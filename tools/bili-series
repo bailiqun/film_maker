@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+用法：bili-series [选项] "B 站合集、系列或多 P 视频链接"
+  --list             预览列表，不下载
+  -o, --output DIR   保存目录，默认 ./bilibili-downloads
+  --items RANGE      选择列表条目，例如 1:3 或 1,4,7
+  --cookies FILE     使用 Netscape 格式的登录 Cookie 文件
+  -h, --help         显示帮助
+
+同一保存目录记录已成功下载的视频。再次运行会跳过这些视频并续传未完成的文件。
+HELP
+}
+
+destination=./bilibili-downloads
+preview=false
+url=
+extra=()
+while (($#)); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --list) preview=true; shift ;;
+        -o|--output|--items|--cookies)
+            if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+                printf '选项 %s 需要一个值。\n' "$1" >&2
+                exit 2
+            fi
+            case "$1" in
+                -o|--output) destination=$2 ;;
+                --items) extra+=(--playlist-items "$2") ;;
+                --cookies) extra+=(--cookies "$2") ;;
+            esac
+            shift 2 ;;
+        http://*|https://*)
+            if [[ -n "$url" ]]; then
+                printf '每次运行请输入一个系列链接。\n' >&2
+                exit 2
+            fi
+            url=$1
+            shift ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+if [[ ! "$url" =~ ^https?://(([[:alnum:]-]+\.)*bilibili\.com|b23\.tv)/ ]]; then
+    printf '请输入完整的 B 站链接。\n' >&2
+    exit 2
+fi
+
+if command -v yt-dlp >/dev/null; then
+    downloader=(yt-dlp)
+elif command -v uvx >/dev/null; then
+    downloader=(uvx yt-dlp)
+else
+    printf '请先安装 yt-dlp，例如 brew install yt-dlp ffmpeg。\n' >&2
+    exit 1
+fi
+
+# macOS system Bash 3.2 需要显式处理空数组和 nounset 的组合。
+common=(--ignore-config --use-extractors default,-generic --yes-playlist)
+if [[ "$preview" == true ]]; then
+    exec "${downloader[@]}" "${common[@]}" ${extra[@]+"${extra[@]}"} \
+        --flat-playlist --print '%(playlist_index|1)s. %(title,url|未知条目)s' -- "$url"
+fi
+
+if ! command -v ffmpeg >/dev/null; then
+    printf '请安装 ffmpeg 以合并视频和音频，例如 brew install ffmpeg。\n' >&2
+    exit 1
+fi
+
+mkdir -p -- "$destination"
+destination=$(cd -- "$destination" && pwd -P)
+exec "${downloader[@]}" "${common[@]}" ${extra[@]+"${extra[@]}"} \
+    --no-abort-on-error --continue --no-overwrites \
+    --download-archive "$destination/.download-archive.txt" \
+    --paths "$destination" \
+    --output '%(playlist_title,series|单个视频).70B/%(playlist_index|1)03d - %(title).130B [%(id)s].%(ext)s' \
+    --format 'bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv+ba/b' \
+    --merge-output-format 'mp4/mkv' -- "$url"

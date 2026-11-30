@@ -1,0 +1,17 @@
+{
+  "name": "ai-filmmaking",
+  "version": "1.0.0",
+  "description": "一个入口制作 AI 短片，按项目进度衔接编剧、导演、声音、试拍、生成、剪辑和评审。",
+  "author": {
+    "name": "AI Filmmaking Studio"
+  },
+  "keywords": [
+    "电影",
+    "短片",
+    "微电影",
+    "编剧",
+    "导演",
+    "AI视频",
+    "剪辑"
+  ]
+}

@@ -1,0 +1,15 @@
+.DS_Store
+/.runtime/
+/bilibili-downloads/
+/projects/
+/src/FilmStudio/projects/
+/src/FilmStudio/app/*.backup-*.html
+/src/mcp/test_image/
+/skills/ai-filmmaking/两只斗.md
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/

@@ -1,0 +1,6 @@
+fastapi
+httpx
+numpy
+Pillow
+python-dotenv
+uvicorn

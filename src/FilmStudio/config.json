@@ -1,0 +1,6 @@
+{
+  "port": 5179,
+  "projectsDir": "projects",
+  "mcpUrl": "http://127.0.0.1:6667/mcp",
+  "mcpWorkspace": "../../.runtime/mcp/workspace"
+}

@@ -1,0 +1,613 @@
+#!/usr/bin/env node
+// FilmStudio 本地画布服务：零依赖，Node 18+。
+//   node server.js          → 只开画布网页 http://localhost:5179
+//   node server.js --mcp    → 同时在 stdio 上提供 MCP 工具（给 Claude 桌面版用），并开画布网页
+// HTTP MCP 端点：POST http://localhost:5179/mcp
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const https = require('https');
+const { URL } = require('url');
+const { checkFilmWorkflow } = require('./film-workflow');
+
+const MCP_STDIO = process.argv.includes('--mcp');
+const log = (...a) => (MCP_STDIO ? console.error : console.log)(...a);
+
+const ROOT = __dirname;
+const CONFIG_PATH = path.join(ROOT, 'config.json');
+const DEFAULT_CONFIG = {
+  port: 5178,
+  projectsDir: 'projects',
+  mcpUrl: 'http://127.0.0.1:6667/mcp',
+  // mymcp 的 output_path 相对它自己的工作区；填上绝对路径，画布才能显示和收入 mymcp 生成的文件（mcp: 前缀）。
+  mcpWorkspace: '../../.runtime/mcp/workspace'
+};
+function loadConfig() {
+  let cfg = {};
+  try { cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch (_) {}
+  const config = Object.assign({}, DEFAULT_CONFIG, cfg);
+  if (config.mcpWorkspace) config.mcpWorkspace = path.resolve(ROOT, config.mcpWorkspace);
+  return config;
+}
+let CONFIG = loadConfig();
+const PROJECTS = () => path.resolve(ROOT, CONFIG.projectsDir);
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
+  '.yaml': 'text/plain; charset=utf-8', '.yml': 'text/plain; charset=utf-8', '.fountain': 'text/plain; charset=utf-8', '.jsonl': 'text/plain; charset=utf-8',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.flac': 'audio/flac'
+};
+const TEXT_EXT = /\.(md|txt|fountain|ya?ml|json|csv)$/i;
+const NODE_W = 280;
+
+function send(res, code, body, type) {
+  const isBuf = Buffer.isBuffer(body);
+  const data = isBuf || typeof body === 'string' ? body : JSON.stringify(body);
+  res.writeHead(code, { 'Content-Type': type || (isBuf ? 'application/octet-stream' : 'application/json; charset=utf-8'), 'Cache-Control': 'no-store' });
+  res.end(data);
+}
+function bad(res, code, msg) { send(res, code, { error: msg }); }
+const err = (msg, code = 400) => Object.assign(new Error(msg), { code });
+
+function readBody(req, limit = 1024 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let n = 0;
+    req.on('data', c => { n += c.length; if (n > limit) { reject(err('too large', 413)); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+const safeId = s => /^[a-zA-Z0-9_\-一-龥]+$/.test(s || '');
+function projectDir(id) {
+  if (!safeId(id)) throw err('bad project id: ' + id);
+  return path.join(PROJECTS(), id);
+}
+function within(base, rel) {
+  const abs = path.resolve(base, rel || '');
+  if (abs !== base && !abs.startsWith(base + path.sep)) throw err('path escapes folder');
+  return abs;
+}
+const inProject = (id, rel) => within(projectDir(id), rel);
+// 节点 file 字段：普通相对路径在工程内；"mcp:xxx" 指向 mymcp 工作区。
+function resolveFile(id, rel) {
+  if (rel && rel.startsWith('mcp:')) {
+    if (!CONFIG.mcpWorkspace) throw err('mcpWorkspace 未设置，无法读取 ' + rel, 404);
+    return within(path.resolve(CONFIG.mcpWorkspace), rel.slice(4));
+  }
+  return inProject(id, rel);
+}
+
+async function writeAtomic(file, data) {
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now() + Math.random().toString(36).slice(2, 6);
+  await fsp.writeFile(tmp, data);
+  await fsp.rename(tmp, file);
+}
+
+// ---------- 工程读写（同一进程内按工程串行） ----------
+const locks = new Map();
+function withLock(id, fn) {
+  const prev = locks.get(id) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  locks.set(id, next.catch(() => {}));
+  return next;
+}
+async function loadProject(id) {
+  try { return JSON.parse(await fsp.readFile(inProject(id, 'project.json'), 'utf8')); }
+  catch (e) { if (e.code === 'ENOENT') throw err('工程不存在：' + id, 404); throw e; }
+}
+async function saveProject(id, p) {
+  p.updated = new Date().toISOString();
+  await writeAtomic(inProject(id, 'project.json'), JSON.stringify(p, null, 2));
+  return (await fsp.stat(inProject(id, 'project.json'))).mtimeMs;
+}
+function mutate(id, fn) {
+  return withLock(id, async () => { const p = await loadProject(id); p.nodes = p.nodes || []; const r = await fn(p); await saveProject(id, p); return r; });
+}
+
+// ---------- 过程日志 events.jsonl（只追加） ----------
+async function appendEvent(id, ev) {
+  const e = Object.assign({ t: new Date().toISOString(), actor: 'claude' }, ev);
+  await fsp.appendFile(inProject(id, 'events.jsonl'), JSON.stringify(e) + '\n');
+  return e;
+}
+async function readEvents(id, { since, node, limit } = {}) {
+  let txt = '';
+  try { txt = await fsp.readFile(inProject(id, 'events.jsonl'), 'utf8'); } catch (_) { return []; }
+  let evs = txt.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
+  if (since) evs = evs.filter(e => e.t > since);
+  if (node) evs = evs.filter(e => e.node === node);
+  if (limit) evs = evs.slice(-limit);
+  return evs;
+}
+const clip = (s, n = 80) => { s = String(s || '').replace(/\s+/g, ' '); return s.length > n ? s.slice(0, n) + '…' : s; };
+// 画布页面保存时，比较前后两版，把有意义的改动记成用户事件。
+function diffEvents(a, b) {
+  const out = []; const A = new Map((a.nodes || []).map(n => [n.id, n]));
+  const B = new Map((b.nodes || []).map(n => [n.id, n]));
+  for (const [id, n] of B) {
+    const o = A.get(id);
+    if (!o) { out.push({ type: 'node_created', node: id, summary: `新建${n.kind === 'group' ? '分组' : '节点'}「${n.title}」` }); continue; }
+    if ((o.status || 'draft') !== (n.status || 'draft')) out.push({ type: 'status', node: id, summary: `状态：${o.status || 'draft'} → ${n.status}`, status: n.status });
+    if ((o.notes || '') !== (n.notes || '')) out.push({ type: 'feedback', node: id, summary: `意见：${clip(n.notes)}`, notes: n.notes });
+    const op = (o.gen || {}).prompt || '', np = (n.gen || {}).prompt || '';
+    if (op !== np) out.push({ type: 'prompt_edit', node: id, summary: `改了提示词（${op.length}→${np.length} 字）`, prompt: np });
+    if (JSON.stringify((o.gen || {}).params || {}) !== JSON.stringify((n.gen || {}).params || {}) || (o.gen || {}).model !== (n.gen || {}).model) out.push({ type: 'params_edit', node: id, summary: '改了生成参数', params: (n.gen || {}).params, model: (n.gen || {}).model });
+    const or = new Set((o.refs || []).map(r => r.id)), nr = new Set((n.refs || []).map(r => r.id));
+    for (const r of nr) if (!or.has(r)) out.push({ type: 'link', node: id, ref: r, summary: `新增引用 ${r}` });
+    for (const r of or) if (!nr.has(r)) out.push({ type: 'unlink', node: id, ref: r, summary: `移除引用 ${r}` });
+    if ((o.file || '') !== (n.file || '')) out.push({ type: 'file', node: id, summary: `当前文件 → ${n.file || '无'}`, file: n.file });
+    if (o.title !== n.title && n.kind !== 'group') out.push({ type: 'rename', node: id, summary: `改名：${o.title} → ${n.title}` });
+  }
+  for (const [id, o] of A) if (!B.has(id)) out.push({ type: 'node_removed', node: id, summary: `移除「${o.title}」` });
+  return out;
+}
+
+async function listProjects() {
+  await fsp.mkdir(PROJECTS(), { recursive: true });
+  const out = [];
+  for (const d of await fsp.readdir(PROJECTS(), { withFileTypes: true })) {
+    if (!d.isDirectory()) continue;
+    const pj = path.join(PROJECTS(), d.name, 'project.json');
+    try {
+      const st = await fsp.stat(pj);
+      const p = JSON.parse(await fsp.readFile(pj, 'utf8'));
+      out.push({ id: d.name, name: p.name || d.name, mtime: st.mtimeMs, nodes: (p.nodes || []).length });
+    } catch (_) {}
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
+async function createProject(name, id) {
+  id = id || 'p' + Date.now().toString(36);
+  if (!safeId(id)) throw err('工程 id 只能用字母、数字、中文、- 和 _');
+  if (fs.existsSync(inProject(id, 'project.json'))) throw err('工程已存在：' + id, 409);
+  const project = { schema: 1, id, name: name || '未命名工程', created: new Date().toISOString(), updated: '', nodes: [] };
+  await fsp.mkdir(projectDir(id), { recursive: true });
+  await saveProject(id, project);
+  await appendEvent(id, { type: 'project_created', summary: `创建工程「${project.name}」` });
+  return id;
+}
+
+// ---------- 布局：没给坐标的节点自动摆放 ----------
+const nodeHeightGuess = n => n.kind === 'text' ? 240 : n.kind === 'audio' ? 200 : 330;
+function insideGroup(g, n) { return n.kind !== 'group' && n.x >= g.x && n.y >= g.y && n.x < g.x + (g.w || 620) && n.y < g.y + (g.h || 400); }
+function autoPlace(p, node, groupId) {
+  const groups = p.nodes.filter(n => n.kind === 'group');
+  const right = p.nodes.length ? Math.max(...p.nodes.map(n => n.x + (n.w || (n.kind === 'group' ? 620 : NODE_W)))) : -90;
+  if (node.kind === 'group') {
+    node.x ??= right + 90;
+    node.y ??= -20;
+    node.w ||= 340;
+    node.h ||= 160;
+    return;
+  }
+  const titles = { text: '文档', image: '图片资产', video: '视频 / 镜头', audio: '声音' };
+  const title = titles[node.kind];
+  let g = groups.find(n => n.id === groupId);
+  if (!g) {
+    g = groups.find(n => n.autoKind === node.kind || n.title === title);
+    if (!g) {
+      g = { id: 'g' + Math.random().toString(36).slice(2, 8), kind: 'group', title,
+        autoKind: node.kind, x: right + 90, y: -20, w: 340, h: 160 };
+      p.nodes.unshift(g);
+    }
+  }
+  const members = p.nodes.filter(n => insideGroup(g, n));
+  const sections = groups.filter(n => n.parentGroup === g.id);
+  node.x ??= g.x + 26;
+  node.y ??= Math.max(g.y + 30, ...members.map(n => n.y + nodeHeightGuess(n) + 44),
+    ...sections.map(n => n.y + (n.h || 400) + 44));
+  g.w = Math.max(g.w || 620, node.x - g.x + (node.w || NODE_W) + 26);
+  g.h = Math.max(g.h || 400, node.y - g.y + nodeHeightGuess(node) + 44);
+}
+
+// ---------- 静态文件（支持 Range） ----------
+async function serveFile(req, res, abs) {
+  let st;
+  try { st = await fsp.stat(abs); } catch (_) { return bad(res, 404, 'not found'); }
+  if (!st.isFile()) return bad(res, 404, 'not a file');
+  const type = MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream';
+  const range = req.headers.range;
+  if (range) {
+    const m = /bytes=(\d*)-(\d*)/.exec(range);
+    const start = m && m[1] ? parseInt(m[1], 10) : 0;
+    let end = m && m[2] ? parseInt(m[2], 10) : st.size - 1;
+    if (start >= st.size) { res.writeHead(416, { 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+    end = Math.min(end, st.size - 1);
+    res.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
+    return fs.createReadStream(abs, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { 'Content-Type': type, 'Content-Length': st.size, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' });
+  fs.createReadStream(abs).pipe(res);
+}
+
+// ---------- 调用 mymcp（Streamable HTTP 客户端） ----------
+let rpcId = 1;
+async function upPost(msg) {
+  const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream' };
+  const url = new URL(CONFIG.mcpUrl);
+  const transport = url.protocol === 'https:' ? https : http;
+  const body = JSON.stringify(msg);
+  headers['Content-Length'] = Buffer.byteLength(body);
+  const { status, responseHeaders, text } = await new Promise((resolve, reject) => {
+    const request = transport.request(url, { method: 'POST', headers }, response => {
+      let text = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => { text += chunk; });
+      response.on('error', reject);
+      response.on('end', () => resolve({ status: response.statusCode, responseHeaders: response.headers, text }));
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+  if (status === 202 || msg.id === undefined) return null;
+  if (status < 200 || status >= 300) throw new Error(`mymcp HTTP ${status}: ${text.slice(0, 300)}`);
+  if ((responseHeaders['content-type'] || '').includes('text/event-stream')) {
+    let last = null;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.startsWith('data:')) continue;
+      try { const j = JSON.parse(line.slice(5).trim()); if (j.id === msg.id) last = j; } catch (_) {}
+    }
+    if (!last) throw new Error('mymcp: 事件流里没有结果');
+    return last;
+  }
+  return JSON.parse(text);
+}
+async function upCall(name, args) {
+  const initialization = await upPost({ jsonrpc: '2.0', id: rpcId++, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'filmstudio', version: '0.2.0' } } });
+  if (initialization?.error) throw new Error('Movie MCP 初始化失败：' + JSON.stringify(initialization.error));
+  await upPost({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const response = await upPost({ jsonrpc: '2.0', id: rpcId++, method: 'tools/call', params: { name, arguments: args } });
+  if (response.error) throw new Error(JSON.stringify(response.error));
+  return response.result;
+}
+function resultJson(result) {
+  const t = (result && result.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
+  try { return JSON.parse(t); } catch (_) { return { text: t }; }
+}
+
+// 把一个文件收进工程，记成节点的新版本
+async function addVersion(id, nodeId, srcAbs, meta) {
+  return mutate(id, async p => {
+    const n = p.nodes.find(x => x.id === nodeId); if (!n) throw err('节点不存在：' + nodeId, 404);
+    n.versions = n.versions || [];
+    const v = n.versions.length + 1;
+    const rel = `assets/gen/${n.id}-v${v}${path.extname(srcAbs) || ''}`;
+    await fsp.mkdir(path.dirname(inProject(id, rel)), { recursive: true });
+    await fsp.copyFile(srcAbs, inProject(id, rel));
+    n.versions.push(Object.assign({ v, file: rel, time: new Date().toISOString() }, meta));
+    n.file = rel;
+    if (meta.workflowFingerprint || !n.status || n.status === 'draft' || n.status === 'rejected') n.status = 'review';
+    return { node: n.id, version: v, file: rel };
+  });
+}
+
+async function generate(id, nodeId, actor = 'user') {
+  CONFIG = loadConfig();
+  if (!CONFIG.mcpWorkspace) throw err('config.json 里的 mcpWorkspace 还没填：需要 mymcp 工作区的绝对路径，才能把生成结果收进工程。');
+  const project = await loadProject(id);
+  const node = (project.nodes || []).find(n => n.id === nodeId);
+  if (!node) throw err('节点不存在：' + nodeId, 404);
+  const gen = node.gen || {};
+  if (!gen.prompt) throw err('这个节点没有提示词');
+  const tool = gen.tool || (node.kind === 'video' ? 'video' : 'image');
+  const workflow = tool === 'video' ? await checkFilmWorkflow(
+    project, node,
+    async file => {
+      const stat = await fsp.stat(resolveFile(id, file)).catch(() => null);
+      return stat?.isFile() ? [stat.size, stat.mtimeMs] : null;
+    },
+    message => err('影视制作关卡：' + message, 409)
+  ) : null;
+  const ext = tool === 'video' ? '.mp4' : '.png';
+  const vno = (node.versions || []).length + 1;
+  const outRel = `filmstudio/${id}/${node.id}-v${vno}${ext}`;
+  const args = Object.assign({}, gen.params || {}, { prompt: gen.prompt, output_path: outRel });
+  if (gen.model) args.model = gen.model;
+  const stage = async src => {
+    const rel = `filmstudio/${id}/refs/${src.id}-${path.basename(src.file).replace(/^mcp:/, '')}`;
+    const dst = path.join(CONFIG.mcpWorkspace, rel);
+    await fsp.mkdir(path.dirname(dst), { recursive: true });
+    await fsp.copyFile(resolveFile(id, src.file), dst);
+    return rel;
+  };
+  const refImgs = [], refAuds = [], used = [];
+  const refs = workflow
+    ? [workflow.frame, ...workflow.audio].map(source => ({ id: source.id }))
+    : node.refs || [];
+  if (workflow) {
+    delete args.reference_image;
+    delete args.reference_images;
+    delete args.reference_audios;
+  }
+  for (const ref of refs) {
+    const src = project.nodes.find(n => n.id === ref.id);
+    if (!src || !src.file) continue;
+    if (src.kind === 'image' && (tool !== 'video' || !refImgs.length)) { refImgs.push(await stage(src)); used.push(src.id); }
+    if (src.kind === 'audio' && tool === 'video') { refAuds.push(await stage(src)); used.push(src.id); }
+  }
+  if (refImgs.length) { if (tool === 'image') args.reference_images = refImgs; else args.reference_image = refImgs[0]; }
+  if (refAuds.length) args.reference_audios = refAuds;
+  await appendEvent(id, { actor, type: 'generate_start', node: nodeId, summary: `开始生成 v${vno}（mymcp ${tool}${refImgs.length ? `，参考图 ${tool === 'image' ? refImgs.length : 1} 张` : ''}）`, args: Object.assign({}, args, { prompt: clip(args.prompt, 200) }) });
+  const started = Date.now();
+  let result;
+  try { result = await upCall({ image: 'gen_image', video: 'gen_video' }[tool] || tool, args); }
+  catch (e) { await appendEvent(id, { actor, type: 'generate_failed', node: nodeId, summary: '生成失败：' + clip(e.message, 200) }); throw e; }
+  const info = resultJson(result);
+  if (result && result.isError) { await appendEvent(id, { actor, type: 'generate_failed', node: nodeId, summary: '生成失败：' + clip(info.text || JSON.stringify(info), 200) }); throw err('生成失败：' + (info.text || JSON.stringify(info)).slice(0, 500), 502); }
+  const produced = info.path || outRel;
+  const abs = path.isAbsolute(produced) ? produced : path.join(CONFIG.mcpWorkspace, produced);
+  const r = await addVersion(id, nodeId, abs, { prompt: gen.prompt, model: info.model || gen.model || '', params: gen.params || {}, refs: (node.refs || []).map(x => x.id), refsSent: used, workflowFingerprint: workflow?.fingerprint, seconds: Math.round((Date.now() - started) / 1000), source: 'mymcp:' + tool, provider: info.provider || '' });
+  await appendEvent(id, { actor, type: 'generated', node: nodeId, summary: `生成完成 v${r.version}（${Math.round((Date.now() - started) / 1000)} 秒，${info.model || tool}）`, file: r.file });
+  return Object.assign(r, { info });
+}
+
+// ---------- 给 Claude 用的 MCP 工具 ----------
+const S = (props, req) => ({ type: 'object', properties: props, required: req || [] });
+const str = d => ({ type: 'string', description: d });
+const TOOLS = [
+  { name: 'canvas_list_projects', description: '列出画布上的所有工程。', inputSchema: S({}) },
+  { name: 'canvas_create_project', description: '新建工程（一部片子一个工程）。返回工程 id。', inputSchema: S({ name: str('工程名，如「厦门亲子民宿宣传片」'), id: str('可选，英文短 id，如 xiamen-promo') }, ['name']) },
+  { name: 'canvas_get_project', description: '读取工程：所有节点（提示词、引用、状态、意见、当前文件、版本数）。每个步骤开始前先读，看用户在画布上改了什么、打回了什么。', inputSchema: S({ project: str('工程 id'), full: { type: 'boolean', description: 'true 时返回完整提示词和版本列表' } }, ['project']) },
+  { name: 'canvas_upsert_node', description: '新建或更新一个节点（按 id 合并字段）。kind: text|image|video|audio|group。生成类节点把提示词放在 gen.prompt，参数放 gen.params，工具放 gen.tool(image|video)。没给坐标时在指定 group 内纵向追加；省略 group 时按文本、图片、视频、声音分组。refs 会整体替换，单独加引用用 canvas_link。', inputSchema: S({ project: str('工程 id'), node: { type: 'object', description: '{id?, kind, title, status?, tags?, text?, file?, gen?, refs?, notes?, x?, y?, w?, h?}' }, group: str('放进哪个分组（分组节点 id）'), reason: str('为什么建/改这个节点，记进过程日志') }, ['project', 'node']) },
+  { name: 'canvas_write_doc', description: '把一份文本（剧本、分镜表、审稿报告……）写成工程 docs/ 下的文件，并建/更新对应的文本节点。用于所有文本产出。', inputSchema: S({ project: str('工程 id'), path: str('docs/ 下的相对路径，如 01-script/screenplay.md'), content: str('完整文本'), node: { type: 'object', description: '{id, title, status?, tags?, refs?}' }, group: str('分组 id'), reason: str('记进过程日志') }, ['project', 'path', 'content', 'node']) },
+  { name: 'canvas_link', description: '让节点 to 引用节点 from（画布上画一条从 from 到 to 的线），role 写用途，如「主体·小兔」「环境1」「风格参考」。', inputSchema: S({ project: str('工程 id'), from: str('被引用的节点 id'), to: str('引用者节点 id'), role: str('用途') }, ['project', 'from', 'to']) },
+  { name: 'canvas_generate', description: '用节点的 gen 设置调用 mymcp 生成（image→Seedream，video→Seedance），影视总控工程会校验定版资产和试拍，按首帧及音色绑定传参；结果收进工程，记为新版本和过程事件。视频可能要几分钟。', inputSchema: S({ project: str('工程 id'), node: str('节点 id') }, ['project', 'node']) },
+  { name: 'canvas_attach_file', description: '把一个已有文件收进节点作为新版本：source 为 "mcp:<mymcp 工作区内相对路径>" 或本机绝对路径。用于直接调用 mymcp 工具生成的结果。', inputSchema: S({ project: str('工程 id'), node: str('节点 id'), source: str('文件来源'), prompt: str('生成这个文件用的提示词'), model: str('模型'), note: str('备注') }, ['project', 'node', 'source']) },
+  { name: 'canvas_log', description: '往过程日志写一条事件：审核结论、关卡签字、决策理由、废片原因等。', inputSchema: S({ project: str('工程 id'), type: str('如 review / gate / decision / reject / note'), summary: str('一句话'), node: str('相关节点 id'), detail: str('可选，长说明') }, ['project', 'type', 'summary']) },
+  { name: 'canvas_read_feedback', description: '读取用户在画布上的操作（改提示词、写意见、改状态、打回、改引用），可按时间过滤。每轮工作开始前调用。', inputSchema: S({ project: str('工程 id'), since: str('ISO 时间，只看这之后的') }, ['project']) },
+  { name: 'canvas_events', description: '读取过程日志（全部角色的事件）。', inputSchema: S({ project: str('工程 id'), node: str('只看某个节点'), limit: { type: 'number' } }, ['project']) }
+];
+
+function summarizeNode(n, full) {
+  const o = { id: n.id, kind: n.kind, title: n.title, status: n.status || 'draft' };
+  if (n.kind === 'group') return Object.assign(o, { x: n.x, y: n.y, w: n.w, h: n.h });
+  if (n.file) o.file = n.file;
+  if (n.text) o.text = full ? n.text : clip(n.text, 200);
+  if (n.gen) o.gen = full ? n.gen : Object.assign({}, n.gen, { prompt: clip(n.gen.prompt, 160) });
+  if ((n.refs || []).length) o.refs = n.refs;
+  if (n.notes) o.notes = n.notes;
+  if ((n.tags || []).length) o.tags = n.tags;
+  o.versions = full ? (n.versions || []) : (n.versions || []).length;
+  return o;
+}
+function cleanNodeInput(node) {
+  const allowed = ['id', 'kind', 'title', 'status', 'tags', 'text', 'file', 'gen', 'refs', 'notes', 'x', 'y', 'w', 'h'];
+  const o = {}; for (const k of allowed) if (node[k] !== undefined) o[k] = node[k];
+  if (o.kind && !['text', 'image', 'video', 'audio', 'group'].includes(o.kind)) throw err('kind 只能是 text|image|video|audio|group');
+  if (o.status && !['draft', 'review', 'approved', 'rejected'].includes(o.status)) throw err('status 只能是 draft|review|approved|rejected');
+  if (o.id && !/^[\w\-一-龥]+$/.test(o.id)) throw err('节点 id 只能用字母、数字、中文、- 和 _');
+  return o;
+}
+async function upsertNode(id, input, group, reason, actor = 'claude') {
+  const node = cleanNodeInput(input || {});
+  const res = await mutate(id, async p => {
+    let n = node.id && p.nodes.find(x => x.id === node.id);
+    const created = !n;
+    if (created) {
+      n = Object.assign({ id: node.id || ((node.kind === 'group' ? 'g' : 'n') + Math.random().toString(36).slice(2, 8)), kind: 'text', title: '未命名', status: 'draft', refs: [], versions: [], tags: [] }, node);
+      if (n.x === undefined || n.y === undefined) autoPlace(p, n, group);
+      p.nodes.push(n);
+      if (n.kind === 'group') p.nodes.sort((a, b) => (a.kind === 'group' ? 0 : 1) - (b.kind === 'group' ? 0 : 1));
+    } else {
+      const before = JSON.stringify({ s: n.status, p: n.gen && n.gen.prompt, notes: n.notes });
+      if (node.gen) node.gen = Object.assign({}, n.gen || {}, node.gen);
+      Object.assign(n, node);
+      n._changed = before !== JSON.stringify({ s: n.status, p: n.gen && n.gen.prompt, notes: n.notes });
+    }
+    for (const r of n.refs || []) if (!p.nodes.some(x => x.id === r.id)) throw err(`引用的节点不存在：${r.id}`);
+    const out = { id: n.id, created, x: n.x, y: n.y }; delete n._changed; return out;
+  });
+  await appendEvent(id, { actor, type: res.created ? 'node_created' : 'node_updated', node: res.id, summary: `${res.created ? '新建' : '更新'}「${input.title || res.id}」${reason ? '：' + reason : ''}`, fields: Object.keys(node).filter(k => !['x', 'y'].includes(k)) });
+  return res;
+}
+
+async function callTool(name, a) {
+  a = a || {};
+  switch (name) {
+    case 'canvas_list_projects': return await listProjects();
+    case 'canvas_create_project': { const id = await createProject(a.name, a.id); return { id, url: `http://localhost:${CONFIG.port}/#${id}` }; }
+    case 'canvas_get_project': { const p = await loadProject(a.project); return { id: p.id, name: p.name, updated: p.updated, nodes: (p.nodes || []).map(n => summarizeNode(n, a.full)) }; }
+    case 'canvas_upsert_node': return await upsertNode(a.project, a.node, a.group, a.reason);
+    case 'canvas_write_doc': {
+      if (!TEXT_EXT.test(a.path)) throw err('文档要用 .md/.txt/.fountain/.yaml/.json 结尾');
+      const rel = 'docs/' + a.path.replace(/^docs\//, '');
+      const existed = await withLock(a.project, async () => {
+        await loadProject(a.project);
+        const file = inProject(a.project, rel);
+        const exists = fs.existsSync(file);
+        await writeAtomic(file, a.content);
+        return exists;
+      });
+      const node = Object.assign({ kind: 'text' }, a.node || {}, { file: rel });
+      const r = await upsertNode(a.project, node, a.group, (existed ? '改写 ' : '写入 ') + rel + (a.reason ? '：' + a.reason : ''));
+      return Object.assign(r, { file: rel, chars: a.content.length });
+    }
+    case 'canvas_link': {
+      await mutate(a.project, async p => {
+        const t = p.nodes.find(n => n.id === a.to), f = p.nodes.find(n => n.id === a.from);
+        if (!t || !f) throw err('节点不存在');
+        t.refs = t.refs || [];
+        const ex = t.refs.find(r => r.id === a.from);
+        if (ex) ex.role = a.role || ex.role; else t.refs.push({ id: a.from, role: a.role || '' });
+      });
+      await appendEvent(a.project, { type: 'link', node: a.to, ref: a.from, summary: `${a.to} 引用 ${a.from}${a.role ? '（' + a.role + '）' : ''}` });
+      return { ok: true };
+    }
+    case 'canvas_generate': return await generate(a.project, a.node, 'claude');
+    case 'canvas_attach_file': {
+      CONFIG = loadConfig();
+      const abs = a.source.startsWith('mcp:') ? resolveFile(a.project, a.source) : path.resolve(a.source);
+      const r = await addVersion(a.project, a.node, abs, { prompt: a.prompt || '', model: a.model || '', note: a.note || '', source: a.source });
+      await appendEvent(a.project, { type: 'generated', node: a.node, summary: `收入 v${r.version}：${a.source}${a.note ? '（' + a.note + '）' : ''}`, file: r.file });
+      return r;
+    }
+    case 'canvas_log': return await appendEvent(a.project, { type: a.type, summary: a.summary, node: a.node, detail: a.detail });
+    case 'canvas_read_feedback': {
+      const evs = (await readEvents(a.project, { since: a.since })).filter(e => e.actor === 'user');
+      const p = await loadProject(a.project);
+      return { userEvents: evs, rejected: p.nodes.filter(n => n.status === 'rejected').map(n => ({ id: n.id, title: n.title, notes: n.notes || '' })), withNotes: p.nodes.filter(n => n.notes).map(n => ({ id: n.id, title: n.title, status: n.status, notes: n.notes })) };
+    }
+    case 'canvas_events': return await readEvents(a.project, { node: a.node, limit: a.limit || 200 });
+    default: throw err('未知工具：' + name, 404);
+  }
+}
+
+async function handleRpc(msg) {
+  if (msg.id === undefined) return null; // 通知
+  const ok = result => ({ jsonrpc: '2.0', id: msg.id, result });
+  switch (msg.method) {
+    case 'initialize': return ok({ protocolVersion: (msg.params && msg.params.protocolVersion) || '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'filmstudio', version: '0.2.0' },
+      instructions: `FilmStudio 本地画布。影视制作的每一步产出都写进画布：文本用 canvas_write_doc，生成类节点用 canvas_upsert_node + canvas_link 先连好引用，再 canvas_generate；审核与决策用 canvas_log。每轮开始先 canvas_read_feedback。画布网页：http://localhost:${CONFIG.port}` });
+    case 'ping': return ok({});
+    case 'tools/list': return ok({ tools: TOOLS });
+    case 'tools/call': {
+      try {
+        const r = await callTool(msg.params.name, msg.params.arguments);
+        return ok({ content: [{ type: 'text', text: JSON.stringify(r, null, 1) }] });
+      } catch (e) {
+        return ok({ isError: true, content: [{ type: 'text', text: e.message }] });
+      }
+    }
+    default: return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found: ' + msg.method } };
+  }
+}
+
+// ---------- HTTP 路由 ----------
+async function route(req, res) {
+  const u = new URL(req.url, 'http://x');
+  const p = decodeURIComponent(u.pathname);
+  const seg = p.split('/').filter(Boolean);
+
+  if (p === '/mcp') {
+    if (req.method !== 'POST') return bad(res, 405, 'POST only');
+    const msg = JSON.parse((await readBody(req)).toString());
+    const out = Array.isArray(msg) ? (await Promise.all(msg.map(handleRpc))).filter(Boolean) : await handleRpc(msg);
+    if (!out || (Array.isArray(out) && !out.length)) { res.writeHead(202); return res.end(); }
+    return send(res, 200, out);
+  }
+  if (req.method === 'GET' && (p === '/' || p === '/index.html')) return serveFile(req, res, path.join(ROOT, 'app', 'index.html'));
+  if (req.method === 'GET' && seg[0] === 'app') return serveFile(req, res, path.join(ROOT, 'app', path.basename(p)));
+  if (seg[0] === 'files' && seg[1]) { CONFIG = loadConfig(); return serveFile(req, res, resolveFile(seg[1], seg.slice(2).join('/'))); }
+  if (seg[0] !== 'api') return bad(res, 404, 'not found');
+
+  if (p === '/api/config' && req.method === 'GET') { CONFIG = loadConfig(); return send(res, 200, { mcpUrl: CONFIG.mcpUrl, mcpWorkspaceSet: !!CONFIG.mcpWorkspace, projectsDir: PROJECTS() }); }
+  if (p === '/api/projects' && req.method === 'GET') return send(res, 200, await listProjects());
+  if (p === '/api/projects' && req.method === 'POST') {
+    const { name } = JSON.parse((await readBody(req)).toString() || '{}');
+    const id = await createProject(name);
+    await appendEvent(id, { actor: 'user', type: 'note', summary: '在画布上新建工程' });
+    return send(res, 200, { id });
+  }
+
+  const id = seg[2];
+  if (seg[1] === 'projects' && id) {
+    const pj = inProject(id, 'project.json');
+    const sub = seg[3];
+    if (!sub && req.method === 'DELETE') {
+      if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return bad(res, 403, '仅支持从本地画布删除工程');
+      await withLock(id, async () => {
+        const dir = projectDir(id);
+        if (!(await fsp.lstat(dir).catch(() => null))?.isDirectory()) throw err('工程不存在：' + id, 404);
+        await loadProject(id);
+        const trash = path.join(path.dirname(dir), '.trash');
+        await fsp.mkdir(trash, { recursive: true });
+        const batch = await fsp.mkdtemp(path.join(trash, 'deleted-'));
+        await fsp.rename(dir, path.join(batch, id));
+      });
+      return send(res, 200, { ok: true });
+    }
+    if (!sub && req.method === 'GET') {
+      const st = await fsp.stat(pj);
+      return send(res, 200, { mtime: st.mtimeMs, project: JSON.parse(await fsp.readFile(pj, 'utf8')) });
+    }
+    if (!sub && req.method === 'PUT') {
+      const body = JSON.parse((await readBody(req)).toString());
+      const r = await withLock(id, async () => {
+        const old = await loadProject(id);
+        const st = await fsp.stat(pj);
+        if (body.baseMtime && Math.abs(st.mtimeMs - body.baseMtime) > 1) return { conflict: true, mtime: st.mtimeMs };
+        const mtime = await saveProject(id, body.project);
+        for (const ev of diffEvents(old, body.project)) await appendEvent(id, Object.assign({ actor: 'user' }, ev));
+        return { mtime };
+      });
+      return r.conflict ? send(res, 409, { error: 'conflict', mtime: r.mtime }) : send(res, 200, r);
+    }
+    if (sub === 'mtime') {
+      const st = await fsp.stat(pj);
+      const ev = await fsp.stat(inProject(id, 'events.jsonl')).catch(() => null);
+      return send(res, 200, { mtime: st.mtimeMs, events: ev ? ev.mtimeMs : 0 });
+    }
+    if (sub === 'events' && req.method === 'GET') return send(res, 200, await readEvents(id, { node: u.searchParams.get('node') || undefined, limit: 500 }));
+    if (sub === 'upload' && req.method === 'POST') {
+      const name = path.basename(u.searchParams.get('name') || 'file').replace(/[^\w.\-一-龥]/g, '_');
+      const data = await readBody(req);
+      const rel = await withLock(id, async () => {
+        await loadProject(id);
+        let rel = 'assets/uploads/' + name, i = 1;
+        while (fs.existsSync(inProject(id, rel))) rel = 'assets/uploads/' + name.replace(/(\.[^.]*)?$/, `-${i++}$1`);
+        await writeAtomic(inProject(id, rel), data);
+        await appendEvent(id, { actor: 'user', type: 'upload', summary: '上传 ' + rel, file: rel });
+        return rel;
+      });
+      return send(res, 200, { file: rel });
+    }
+    if (sub === 'text') {
+      const rel = u.searchParams.get('path');
+      const abs = resolveFile(id, rel);
+      if (req.method === 'GET') return send(res, 200, await fsp.readFile(abs, 'utf8'), 'text/plain; charset=utf-8');
+      if (req.method === 'PUT') {
+        if (rel.startsWith('mcp:')) throw err('不能改写 mymcp 工作区里的文件');
+        const data = await readBody(req);
+        await withLock(id, async () => {
+          await loadProject(id);
+          await writeAtomic(abs, data);
+          await appendEvent(id, { actor: 'user', type: 'doc_edit', summary: '改写文档 ' + rel, file: rel });
+        });
+        return send(res, 200, { ok: true });
+      }
+    }
+    if (sub === 'generate' && req.method === 'POST') {
+      const { nodeId } = JSON.parse((await readBody(req)).toString());
+      return send(res, 200, await generate(id, nodeId, 'user'));
+    }
+  }
+  return bad(res, 404, 'not found');
+}
+
+const server = http.createServer((req, res) => {
+  route(req, res).catch(e => { log(e); if (!res.headersSent) bad(res, Number.isInteger(e.code) ? e.code : 500, e.message); });
+});
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE') log(`端口 ${CONFIG.port} 已被占用（可能已有一个画布在运行）。${MCP_STDIO ? 'MCP 工具照常可用。' : ''}`);
+  else log(e);
+  if (!MCP_STDIO) process.exit(1);
+});
+server.listen(CONFIG.port, '127.0.0.1', () => {
+  log(`FilmStudio 画布：http://localhost:${CONFIG.port}`);
+  log(`工程目录：${PROJECTS()}`);
+  log(`mymcp：${CONFIG.mcpUrl}${CONFIG.mcpWorkspace ? '' : '（mcpWorkspace 未设置，画布内生成不可用）'}`);
+});
+
+// ---------- stdio MCP（Claude 桌面版直接启动本程序） ----------
+if (MCP_STDIO) {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', chunk => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line) continue;
+      let msg; try { msg = JSON.parse(line); } catch (_) { continue; }
+      handleRpc(msg).then(out => { if (out) process.stdout.write(JSON.stringify(out) + '\n'); }).catch(e => log(e));
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
+}
