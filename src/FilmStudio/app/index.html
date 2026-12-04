@@ -127,6 +127,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;background:var(--s3);border:1px solid
 
 /* 画布 */
 #stage{position:fixed;inset:0;overflow:hidden;cursor:default;background-color:var(--bg);background-image:radial-gradient(color-mix(in srgb,var(--dot) var(--grid-strength,100%),transparent) 1.1px,transparent 1.1px)}
+.snap-guide{position:absolute;pointer-events:none;z-index:100;background:#71dbff}
 #stage.panning{cursor:grabbing}
 #world{position:absolute;left:0;top:0;transform-origin:0 0}
 #edges{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none}
@@ -193,12 +194,24 @@ kbd{font:11px ui-monospace,Menlo,monospace;background:var(--s3);border:1px solid
 .node:hover .port,.node.sel .port,.node.droptarget .port{opacity:1}
 .port:hover{border-color:var(--accent);background:var(--accent);transform:scale(1.25)}
 
-.group{position:absolute;border:1px solid rgba(255,255,255,.06);border-radius:26px;background:rgba(255,255,255,.018)}
-.group.sel{border-color:rgba(242,169,59,.5)}
-.group .gh{position:absolute;left:12px;top:-34px;padding:4px 2px;font-size:14px;font-weight:600;color:var(--t2);cursor:grab;white-space:nowrap;user-select:none;letter-spacing:.2px}
+.group{
+  position:absolute;border:2px solid #454545;border-radius:26px;background:#232323;
+}
+.group.nested{
+  background:transparent;border-color:transparent;border-radius:12px;
+}
+.group.nested::before{
+  content:"";position:absolute;top:0;left:12px;right:12px;height:1px;
+  background:#575757;pointer-events:none;
+}
+.group{transition:border-color 160ms ease-out}
+@media (prefers-reduced-motion:reduce){.group{transition:none}}
+.group.sel{border-color:#f2a93b}
+.group .gh{position:absolute;left:12px;top:-34px;padding:4px 2px;font-size:14px;font-weight:600;color:#ededed;cursor:grab;white-space:nowrap;user-select:none;letter-spacing:.2px}
+.group:not(.nested) > .gh::before{content:"";display:inline-block;width:3px;height:12px;margin-right:8px;vertical-align:-1px;background:#bdbdbd}
+.group.nested .gh{color:#d6d6d6}
 .group .gh:hover{color:var(--text)}
-.group .rz{position:absolute;right:6px;bottom:6px;width:14px;height:14px;cursor:nwse-resize;border-right:2px solid rgba(255,255,255,.15);border-bottom:2px solid rgba(255,255,255,.15);border-radius:0 0 6px 0;opacity:0}
-.group:hover .rz{opacity:1}
+#stage.resize-corner,#stage.resize-corner *{cursor:nwse-resize !important}
 
 /* 通用小件 */
 .ic{display:inline-flex;width:14px;height:14px;flex:none;vertical-align:-2px}
@@ -458,6 +471,7 @@ const KIND = { text:['文','--text-k'], image:['图','--image-k'], video:['视',
 const STATUS = { draft:'草稿', review:'待审', approved:'通过', rejected:'打回' };
 const TEXT_EXT = /\.(md|txt|fountain|ya?ml|json|csv)$/i;
 const NODE_W = 280, PORT_Y = 20;
+function nodeWidth(n){ return n.w || (n.kind==='video' && !n.sourceId ? 320 : NODE_W); }
 function toast(msg, ms=2600){ const t=$('#toast'); t.textContent=msg; t.style.display='block'; clearTimeout(toast._t); toast._t=setTimeout(()=>t.style.display='none', ms); }
 async function api(url, opt={}){ const r = await fetch(url, opt); const ct=r.headers.get('content-type')||''; const body = ct.includes('json') ? await r.json() : await r.text(); if(!r.ok){ const e=new Error(body&&body.error||r.statusText); e.status=r.status; e.body=body; throw e;} return body; }
 const fileUrl = rel => rel ? `/files/${encodeURIComponent(S.pid)}/${rel.split('/').map(encodeURIComponent).join('/')}` + (S.bust[rel] ? '?t='+S.bust[rel] : '') : '';
@@ -616,7 +630,7 @@ function zoomAt(cx, cy, f){
 }
 function bounds(list){
   let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
-  for (const n of list){ const el=document.getElementById('n_'+n.id); const w=n.w||NODE_W, h=n.h||(el?el.offsetHeight:200); x0=Math.min(x0,n.x); y0=Math.min(y0,n.y-(n.kind==='group'?34:0)); x1=Math.max(x1,n.x+w); y1=Math.max(y1,n.y+h); }
+  for (const n of list){ const el=document.getElementById('n_'+n.id); const w=nodeWidth(n), h=n.h||(el?el.offsetHeight:200); x0=Math.min(x0,n.x); y0=Math.min(y0,n.y-(n.kind==='group'?34:0)); x1=Math.max(x1,n.x+w); y1=Math.max(y1,n.y+h); }
   return isFinite(x0) ? {x0,y0,x1,y1} : null;
 }
 function fitView(){
@@ -629,100 +643,282 @@ function fitView(){
 }
 function arrangeNodes(){
   if (!nodes().length) return;
-  const groups = nodes().filter(n => n.kind === 'group');
-  const contains = (g, n) => n.x >= g.x && n.y >= g.y
-    && n.x < g.x + (g.w || 600) && n.y < g.y + (g.h || 400);
-  const sections = new Map(groups.map(g => [g.id, []]));
-  const columns = [];
-  const loose = new Map();
-  const order = (a, b) => a.y - b.y || a.x - b.x;
-  for (const g of groups) {
-    const parent = groups.find(p => p.id === g.parentGroup);
-    let ancestor = parent;
-    const visited = new Set([g.id]);
-    while (ancestor && !visited.has(ancestor.id)) {
-      visited.add(ancestor.id);
-      ancestor = groups.find(p => p.id === ancestor.parentGroup);
-    }
-    if (ancestor) { columns.push(g); continue; }
-    if (parent) sections.get(parent.id).push(g);
-    else columns.push(g);
+  const all = nodes();
+  const changes = [];
+  const loose = all.filter(n => n.kind !== 'group' && !all.some(g => g.kind === 'group' && g.id === n.parentGroup));
+  const buckets = new Map();
+  for (const n of loose) {
+    const kind = byId(n.sourceId)?.kind || n.kind;
+    const title = /封面/.test(n.title) ? '封面素材' :
+      /锁屏|屏幕图文|开场消息|消息气泡|来电叠加/.test(n.title) ? '屏幕图文｜后期叠加' :
+      ({image:'图片素材', audio:'音频素材', video:'视频素材', text:'创作文档'})[kind] || '其他素材';
+    if (!buckets.has(title)) buckets.set(title, []);
+    buckets.get(title).push(n);
   }
-  columns.sort((a, b) => a.x - b.x || a.y - b.y);
-  const members = new Map(groups.map(g => [g.id, []]));
-  for (const n of nodes().filter(n => n.kind !== 'group')) {
-    const group = groups.find(g => g.id === n.parentGroup)
-      || groups.find(g => g.parentGroup && contains(g, n))
-      || columns.find(g => contains(g, n));
-    const list = group ? members.get(group.id) : (loose.get(n.kind) || []);
-    list.push(n);
-    if (!group) loose.set(n.kind, list);
+
+  let bucketY = 0;
+  const bucketX = Math.max(0, ...all.filter(n => n.kind === 'group').map(n => (n.x || 0) + nodeWidth(n))) + 84;
+  for (const [title, cards] of buckets) {
+    let group = all.find(n => n.kind === 'group' && n.title === title);
+    if (!group) {
+      group = {id:uid('g'), kind:'group', title, assetBucket:true, x:bucketX, y:bucketY, w:320, h:120};
+      group.generatedLayout = {x:bucketX, y:bucketY, w:320, h:120};
+      all.push(group);
+      changes.push({id:group.id, created:true});
+    }
+    cards.forEach(n => {
+      changes.push({id:n.id, parentBefore:n.parentGroup ?? null});
+      n.parentGroup = group.id;
+
+    });
+    bucketY += Math.ceil(cards.length/3)*300 + 100;
   }
-  const heights = new Map(nodes().map(n => [n.id, nodeH(n)]));
-  const stack = (list, x, y) => {
-    let width = NODE_W;
-    for (const n of list.sort(order)) {
-      n.x = x;
-      n.y = y;
-      const minHeight = {text:210, image:225, video:335, audio:220}[n.kind] || 210;
-      y += Math.max(minHeight, heights.get(n.id)) + 38;
-      width = Math.max(width, n.w || NODE_W);
+  // Legacy casting boards have one top-level frame per subject, without a stage parent.
+  const children = new Map();
+  for (const n of all) {
+    if (!children.has(n.parentGroup)) children.set(n.parentGroup, []);
+    children.get(n.parentGroup).push(n);
+  }
+  const targets = new Map(all.map(n => [n.id, {...(n.generatedLayout || n)}]));
+  function translate(n, dx, dy){
+    const pos = targets.get(n.id);
+    if (pos) targets.set(n.id, {...pos, x:pos.x + dx, y:pos.y + dy});
+    for (const child of children.get(n.id) || []) translate(child, dx, dy);
+  }
+  const character = g => (children.get(g.id) || []).some(n =>
+    /选角肖像|造型与表演|人物三视图|角色三视图/.test(n.title));
+  let frame = all.find(n => n.legacyCastStage);
+  const roots = all.filter(n => n.kind === 'group' && targets.get(n.id) &&
+    (frame ? n.parentGroup === frame.id : !n.parentGroup));
+  const cast = roots.filter(character);
+  if (cast.length > 1) {
+    const lane = roots.filter(g => cast.includes(g) || /^(场景设计|场景参考|道具设计)/.test(g.title));
+    const left = Math.min(...lane.map(g => targets.get(g.id).x));
+    let top = Math.min(...lane.map(g => targets.get(g.id).y));
+    const frameTop = top - 64;
+    if (!frame) {
+      const id = byId('stage-assets') ? uid('g') : 'stage-assets';
+      frame = {id, kind:'group', title:'03 人物、场景和道具', legacyCastStage:true};
+      all.unshift(frame);
+      changes.push({id, created:true});
     }
-    return {width, bottom:y};
-  };
-  const packRows = (list, x, y) => {
-    const rows = new Map();
-    for (const n of list.sort(order)) {
-      const key = n.layoutRow ?? Number.MAX_SAFE_INTEGER;
-      if (!rows.has(key)) rows.set(key, []);
-      rows.get(key).push(n);
-    }
-    let width = NODE_W;
-    for (const [, row] of [...rows].sort(([a], [b]) => a - b)) {
-      for (let i = 0; i < row.length; i += 4) {
-        let right = x, height = 0;
-        for (const n of row.slice(i, i + 4)) {
-          n.x = right;
-          n.y = y;
-          right += (n.w || NODE_W) + 24;
-          height = Math.max(height, heights.get(n.id));
+    for (const g of lane) {
+      if (g.parentGroup !== frame.id) {
+        changes.push({id:g.id, parentBefore:g.parentGroup ?? null});
+        g.parentGroup = frame.id;
+      }
+      const pos = targets.get(g.id);
+      translate(g, left - pos.x, top - pos.y);
+      if (cast.includes(g)) {
+        const cards = children.get(g.id) || [];
+        const visuals = cards.filter(n => n.kind !== 'audio');
+        const voices = cards.filter(n => n.kind === 'audio');
+        let right = left, bottom = top + 34;
+        for (const section of [visuals, voices]) {
+          for (let i = 0; i < section.length; i += 4) {
+            let x = left + 26, rowHeight = 0;
+            for (const card of section.slice(i, i + 4)) {
+              const original = targets.get(card.id) || card;
+              targets.set(card.id, {...original, x, y:bottom});
+              x += (original.w || nodeWidth(card)) + 24;
+              rowHeight = Math.max(rowHeight, cardHeight(card));
+            }
+            right = Math.max(right, x - 24);
+            bottom += rowHeight + 32;
+          }
         }
-        width = Math.max(width, right - x - 24);
-        y += height + 28;
+        targets.set(g.id, {...targets.get(g.id), w:right-left+26, h:bottom-top});
+      }
+      top += targets.get(g.id).h + 52;
+    }
+    const box = {x:left-26, y:frameTop, w:Math.max(...lane.map(g => targets.get(g.id).w || g.w))+52,
+      h:top-52+26-frameTop};
+
+    targets.set(frame.id, box);
+  }
+  // Keep each shot together and read numbered shots left to right, three per row.
+  const shots = all.filter(g => g.kind === 'group' && !g.parentGroup &&
+    /^镜(?:头)?\s*\d+/i.test(g.title) && targets.has(g.id) && targets.get(g.id))
+    .sort((a,b) => a.title.localeCompare(b.title,'zh-CN',{numeric:true}));
+  if (shots.length > 1) {
+    const start = Math.min(...shots.map(g => targets.get(g.id).x));
+    let y = Math.min(...shots.map(g => targets.get(g.id).y));
+    for (let i = 0; i < shots.length; i += 3) {
+      let x = start, height = 0;
+      for (const g of shots.slice(i, i+3)) {
+        const pos = targets.get(g.id);
+        translate(g, x-pos.x, y-pos.y);
+        x += (pos.w || g.w) + 74;
+        height = Math.max(height, pos.h || g.h);
+      }
+      y += height + 50;
+    }
+  }
+  // Fit descendants first so sibling frames reserve their full occupied area.
+  children.clear();
+  for (const n of all) {
+    const parent = n.parentGroup || null;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(n);
+  }
+  function cardHeight(n) {
+    return Math.max(nodeH(n), n.kind === 'video' && !n.sourceId ? 360 : 0,
+      (n.kind === 'image' && n.file || byId(n.sourceId)?.kind === 'image') ? 236 : 0);
+  }
+  function pack(parent) {
+    const placed = [];
+    const items = [...(children.get(parent) || [])];
+    const owner = byId(parent);
+    if (owner && items.length && items.every(n => n.kind !== 'group') &&
+        (owner.assetBucket || /素材|屏幕图文|场景与道具/.test(owner.title))) {
+      const origin = targets.get(parent);
+      let y = origin.y + 40;
+      for (let i = 0; i < items.length; i += 3) {
+        let x = origin.x + 26, height = 0;
+        for (const n of items.slice(i, i+3)) {
+          const pos = targets.get(n.id);
+          pos.x = x; pos.y = y;
+          x += (pos.w || nodeWidth(n)) + 24;
+          height = Math.max(height, cardHeight(n));
+        }
+        y += height + 32;
       }
     }
-    return {width, bottom:y};
-  };
-  const pack = (g, x, y) => {
-    g.x = x;
-    g.y = y;
-    const place = g.layout === 'rows' ? packRows : stack;
-    const row = place(members.get(g.id), x + 26, y + 30);
-    let width = row.width + 52, bottom = row.bottom;
-    for (const child of sections.get(g.id).sort(order)) {
-      pack(child, x + 26, bottom + 28);
-      bottom = child.y + child.h + 26;
-      width = Math.max(width, child.w + 52);
+    items.sort((a,b) => targets.get(a.id).y-targets.get(b.id).y || targets.get(a.id).x-targets.get(b.id).x);
+    for (const n of items) {
+      const pos = targets.get(n.id);
+      const group = n.kind === 'group';
+      if (group) {
+        const inside = pack(n.id);
+        if (inside.length) {
+          pos.x = Math.min(pos.x, ...inside.map(r => r.x-26));
+          pos.y = Math.min(pos.y, ...inside.map(r => r.y-34));
+          pos.w = Math.max(pos.w || 0, ...inside.map(r => r.right-pos.x+26));
+          pos.h = Math.max(pos.h || 0, ...inside.map(r => r.bottom-pos.y+26));
+        }
+      }
+      const width = pos.w || nodeWidth(n);
+      const height = group ? pos.h || 400 : cardHeight(n);
+      const label = group ? 34 : 0;
+      let y = pos.y-label;
+      for (const r of placed.slice().sort((a,b) => a.y-b.y)) {
+        if (pos.x < r.right+24 && pos.x+width+24 > r.x && y < r.bottom+24 && y+label+height+24 > r.y)
+          y = r.bottom+24;
+      }
+      if (y !== pos.y-label) translate(n, 0, y+label-pos.y);
+      placed.push({x:pos.x, y, right:pos.x+width, bottom:y+label+height});
     }
-    g.w = width;
-    g.h = Math.max(132, bottom - y);
-  };
-  let x = 0;
-  for (const g of columns) {
-    pack(g, x, 0);
-    x += g.w + 110;
+    return placed;
   }
-  for (const [kind, list] of loose) {
-    const titles = {text:'文档', image:'图片资产', video:'视频 / 镜头', audio:'声音'};
-    const g = {id:uid('g'), kind:'group', title:titles[kind] || '其他'};
-    members.set(g.id, list);
-    sections.set(g.id, []);
-    pack(g, x, 0);
-    nodes().unshift(g);
-    x += g.w + 110;
+  pack(null);
+  // Place top-level stages using their final, fitted sizes.
+  const functionalOrder = [
+    /剧情|剧本|故事|简报|创意|文档/,
+    /分镜|导演|首帧/,
+    /声音|音频|音色|配乐/,
+    /人物|角色|选角|肖像|造型/,
+    /场景|道具|美术|参考图|风格|锚点|图片|产品|资产|素材库/,
+    /后期|叠加|屏幕图文/,
+    /视频|镜头|^镜\s*\d|第.+幕|生成/,
+    /剪辑|交付|成片|整片|封面|导出/
+  ];
+  function role(title) {
+    const index = functionalOrder.findIndex(pattern => pattern.test(title));
+    return index < 0 ? functionalOrder.length : index;
   }
-  renderAll(); fitView(); markDirty();
-  if (S.sel) openSide(S.sel, true);
+  const columns = [], extra = new Map();
+  const topGroups = children.get(null) || [];
+  const looseGroups = [];
+  const numberedShots = topGroups.some(g => /动态分镜/.test(g.title));
+  for (const g of topGroups) {
+    const match = /^(\d+)([a-z]?)(?![\da-z])/i.exec((g.title || '').trim());
+    if (match && !(numberedShots && /^\d+\s*·/.test(g.title))) {
+      columns.push({key:match[1]+match[2], category:role(g.title), title:g.title, groups:[g]});
+    } else looseGroups.push(g);
+  }
+  const compare = (a,b) => (a || '').localeCompare(b || '', 'zh-CN', {numeric:true});
+  columns.sort((a,b) => compare(a.key,b.key));
+  for (const g of looseGroups) {
+    const title = g.title || '';
+    const isShot = /^(?:镜(?:头)?\s*\d|\d+\s*·)/.test(title);
+    let category = isShot ? 6 : role(title);
+    if (g.assetBucket) {
+      const roles = new Set((children.get(g.id) || []).map(n => role(n.title || '')));
+      if (roles.size === 1 && !roles.has(functionalOrder.length)) category = [...roles][0];
+    }
+    if (category === functionalOrder.length) {
+      const kinds = new Set((children.get(g.id) || []).map(n => n.kind));
+      if (kinds.size === 1) category = ({text:0,audio:2,image:4,video:6})[[...kinds][0]] ?? category;
+    }
+    const column = columns.find(c => c.category === category || functionalOrder[category]?.test(c.title));
+    if (column && !isShot) column.groups.push(g);
+    else {
+      const key = isShot ? 'shots' : category;
+      if (!extra.has(key)) extra.set(key,{category,groups:[],perRow:isShot ? 3 : 1});
+      extra.get(key).groups.push(g);
+    }
+  }
+  for (const col of [...extra.values()].sort((a,b) => a.category-b.category)) {
+    const next = columns.findIndex(c => c.category > col.category);
+    columns.splice(next < 0 ? columns.length : next,0,col);
+  }
+  let left = 0;
+  for (const col of columns) {
+    const start = col.key ? 1 : 0;
+    const groups = col.groups.slice(0,start).concat(col.groups.slice(start).sort((a,b) => compare(a.title,b.title)));
+    let top = 0, right = left;
+    const perRow = col.perRow || 1;
+    for (let i = 0; i < groups.length; i += perRow) {
+      let x = left, height = 0;
+      for (const g of groups.slice(i,i+perRow)) {
+        const pos = targets.get(g.id);
+        translate(g,x-pos.x,top-pos.y);
+        x += (pos.w || nodeWidth(g)) + 80;
+        height = Math.max(height,pos.h || nodeH(g));
+      }
+      right = Math.max(right,x);
+      top += height + 84;
+    }
+    left = right;
+  }
+  for (const n of all) {
+    const target = targets.get(n.id);
+    if (!target || !['x','y','w','h'].some(k => n[k] !== target[k])) continue;
+    changes.push({id:n.id, before:{x:n.x, y:n.y, w:n.w, h:n.h}});
+    for (const key of ['x','y','w','h']) {
+      if (target[key] === undefined) delete n[key];
+      else n[key] = target[key];
+    }
+  }
+  if (!changes.length) return toast('当前分组已整理');
+  S.project.layoutUndo = changes;
+  renderAll(); markDirty();
+}
+function undoLayout(){
+  if (!S.project?.layoutUndo) return;
+  for (const change of S.project.layoutUndo) {
+    if (change.created) {
+      S.project.nodes = nodes().filter(n => n.id !== change.id);
+      continue;
+    }
+    const n = byId(change.id);
+    if ('anchorBefore' in change) {
+      if (n && change.anchorBefore) n.generatedLayout = change.anchorBefore;
+      else if (n) delete n.generatedLayout;
+      continue;
+    }
+    if ('parentBefore' in change) {
+      if (n && change.parentBefore == null) delete n.parentGroup;
+      else if (n) n.parentGroup = change.parentBefore;
+      continue;
+    }
+    if (n) for (const k of ['x','y','w','h']) {
+      if (change.before[k] === undefined) delete n[k];
+      else n[k] = change.before[k];
+    }
+  }
+  delete S.project.layoutUndo;
+  renderAll(); markDirty(); toast('已恢复整理前的排布');
 }
 function zoomBy(f){ const r=stage.getBoundingClientRect(); zoomAt(r.left+r.width/2, r.top+r.height/2, f); }
 $('#fit').onclick = fitView;
@@ -1053,13 +1249,14 @@ function renderNode(n){
   if (n.kind === 'group') {
     if (fresh) { el = document.createElement('div'); el.className='group'; el.id='n_'+n.id; world.insertBefore(el, svg); bindGroup(el, n); }
     mark();
+    el.classList.toggle('nested', byId(n.parentGroup)?.kind === 'group');
     el.style.left=n.x+'px'; el.style.top=n.y+'px'; el.style.width=(n.w||600)+'px'; el.style.height=(n.h||400)+'px';
-    el.innerHTML = `<div class="gh">${esc(n.title||'分组')}</div><div class="rz"></div>`;
+    el.innerHTML = `<div class="gh">${esc(n.title||'分组')}</div>`;
     return el;
   }
   if (fresh) { el = document.createElement('div'); el.className='node'; el.id='n_'+n.id; world.appendChild(el); bindNode(el, n); }
   mark();
-  el.style.left=n.x+'px'; el.style.top=n.y+'px'; el.style.width=(n.w||NODE_W)+'px';
+  el.style.left=n.x+'px'; el.style.top=n.y+'px'; el.style.width=(nodeWidth(n))+'px';
   el.classList.toggle('reference', !!n.sourceId);
   el.classList.toggle('compact', n.w <= 160);
   if (n.sourceId) {
@@ -1120,10 +1317,12 @@ function renderNode(n){
 }
 function nodeH(n){ const el=document.getElementById('n_'+n.id); return el ? el.offsetHeight : 120; }
 function edgePath(a, b){
-  const x1=a.x+(a.w||NODE_W), y1=a.y+PORT_Y, x2=b.x, y2=b.y+PORT_Y; const dx=Math.max(60, Math.abs(x2-x1)/2);
+  const x1=a.x+(nodeWidth(a)), y1=a.y+PORT_Y, x2=b.x, y2=b.y+PORT_Y; const dx=Math.max(60, Math.abs(x2-x1)/2);
   return { d:`M${x1},${y1} C${x1+dx},${y1} ${x2-dx},${y2} ${x2},${y2}`, mx:(x1+x2)/2, my:(y1+y2)/2 };
 }
+let renderedEdges = [];
 function drawEdges(){
+  renderedEdges = [];
   if (!S.project) { svg.innerHTML=''; return; }
   const parts = [];
   const aliases = new Map();
@@ -1134,10 +1333,19 @@ function drawEdges(){
   }
   for (const n of nodes()) for (const r of (n.refs||[])) {
     const src = byId(r.id); if (!src) continue;
-    const p = edgePath(aliases.get(n.parentGroup)?.get(src.id) || src, n); const key = r.id+'>'+n.id;
+    const from = aliases.get(n.parentGroup)?.get(src.id) || src;
+    renderedEdges.push({from,to:n,hasLabel:!!r.role});
+    const p = edgePath(from, n); const key = r.id+'>'+n.id;
     parts.push(`<path class="e" data-k="${esc(key)}" d="${p.d}"/><path class="hit" data-k="${esc(key)}" d="${p.d}"/>${r.role?`<text data-k="${esc(key)}" x="${p.mx}" y="${p.my-6}" text-anchor="middle">${esc(r.role)}</text>`:''}`);
   }
   svg.innerHTML = parts.join('') + '<path class="temp" id="tempEdge" d="" style="display:none"/>';
+  let element = svg.firstElementChild;
+  for (const edge of renderedEdges) {
+    edge.path = element;
+    edge.hit = element.nextElementSibling;
+    edge.label = edge.hasLabel ? edge.hit.nextElementSibling : null;
+    element = (edge.label || edge.hit).nextElementSibling;
+  }
   svg.querySelectorAll('path.hit').forEach(h => h.addEventListener('pointerdown', e => { e.stopPropagation(); S.selEdge = h.dataset.k; S.sel=null; closeSide(); highlight(); }));
   highlight();
 }
@@ -1146,11 +1354,13 @@ function descendants(id, acc=new Set()){ for(const n of nodes()) if((n.refs||[])
 function highlight(){
   if (!S.project) return;
   const q = S.search.trim().toLowerCase();
-  const up = S.sel ? ancestors(S.sel) : null, down = S.sel ? descendants(S.sel) : null;
+  const selected = byId(S.sel);
+  const traceRefs = selected && selected.kind !== 'group';
+  const up = traceRefs ? ancestors(selected.id) : null, down = traceRefs ? descendants(selected.id) : null;
   for (const n of nodes()) {
     const el = document.getElementById('n_'+n.id); if(!el) continue;
     el.classList.toggle('sel', n.id===S.sel);
-    const onPath = !!up && (up.has(n.id) || (n.parentGroup === byId(S.sel)?.parentGroup && up.has(n.sourceId)));
+    const onPath = !!up && (up.has(n.id) || (n.parentGroup === selected.parentGroup && up.has(n.sourceId)));
     el.classList.toggle('up', onPath);
     el.classList.toggle('down', !!down && down.has(n.id));
     el.classList.toggle('dim', !!up && n.kind!=='group' && n.id!==S.sel && !onPath && !down.has(n.id));
@@ -1171,7 +1381,7 @@ function highlight(){
 // ---------- 交互：平移 / 拖动 / 连线 ----------
 let drag = null;
 stage.addEventListener('pointerdown', e => {
-  if (e.target.closest('.node,.group .gh,.group .rz') || e.button!==0) return;
+  if (e.target.closest('.node,.group .gh') || e.button!==0) return;
   if (e.target.closest('#edges path.hit')) return;
   drag = { mode:'pan', sx:e.clientX, sy:e.clientY, vx:S.view.x, vy:S.view.y, moved:false };
   stage.classList.add('panning'); stage.setPointerCapture(e.pointerId);
@@ -1199,12 +1409,37 @@ function bindNode(el, n){
     select(n.id); openReader(n.id);
   });
 }
+// Use the painted corner in viewport coordinates, even where an SVG wire crosses it.
+function cornerGroup(e){
+  if (e.target.closest('.node,.gh')) return null;
+  const frame = e.target.closest('.group') || (svg.contains(e.target) &&
+    document.elementsFromPoint(e.clientX,e.clientY).find(el => el.classList.contains('group')));
+  if (!frame) return null;
+  const rect = frame.getBoundingClientRect();
+  const radius = Math.min(parseFloat(getComputedStyle(frame).borderBottomRightRadius)*S.view.k,
+    rect.width/2, rect.height/2);
+  const x=e.clientX-(rect.right-radius), y=e.clientY-(rect.bottom-radius);
+  const reach=Math.min(16,rect.width/4,rect.height/4);
+  if (x < -reach || y < -reach || Math.abs(Math.hypot(Math.max(0,x),Math.max(0,y))-radius)>reach) return null;
+  return byId(frame.id.slice(2));
+}
+stage.addEventListener('pointermove', e => {
+  if (!drag) stage.classList.toggle('resize-corner', !!cornerGroup(e));
+},true);
+stage.addEventListener('pointerleave', () => stage.classList.remove('resize-corner'));
+stage.addEventListener('pointerdown', e => {
+  if (e.button!==0 || drag) return;
+  const g=cornerGroup(e);
+  if (!g) return;
+  e.stopImmediatePropagation();
+  drag={mode:'resize',id:g.id,sx:e.clientX,sy:e.clientY,w:g.w||600,h:g.h||400};
+  stage.setPointerCapture(e.pointerId);
+},true);
 function bindGroup(el, n){
   el.addEventListener('pointerdown', e => {
     if (e.button!==0) return;
     const g = byId(n.id); if(!g) return;
-    if (e.target.classList.contains('rz')) { e.stopPropagation(); drag = { mode:'resize', id:g.id, sx:e.clientX, sy:e.clientY, w:g.w||600, h:g.h||400 }; stage.setPointerCapture(e.pointerId); return; }
-    if (!e.target.classList.contains('gh')) return;
+    if (e.target !== el && !e.target.classList.contains('gh')) return;
     e.stopPropagation();
     const inside = nodes().filter(m => m.kind!=='group' && m.x>=g.x && m.y>=g.y && m.x < g.x+(g.w||600) && m.y < g.y+(g.h||400));
     const sections = nodes().filter(m => m.kind === 'group' && m.parentGroup === g.id);
@@ -1213,17 +1448,102 @@ function bindGroup(el, n){
     stage.setPointerCapture(e.pointerId);
   });
 }
+function clearSnapGuides(){
+  world.querySelectorAll('.snap-guide').forEach(line => line.remove());
+}
+function snapDrag(dx, dy, free){
+  const resize = drag.mode === 'resize';
+  const subject = byId(resize ? drag.id : drag.clickId);
+  const box = n => ({x:n.x, y:n.y, w:nodeWidth(n), h:nodeH(n)});
+  if (!drag.snap) {
+    const moving = new Set(drag.ids || [subject.id]);
+    drag.snap = {origin:box(subject), peers:nodes().filter(n => !moving.has(n.id) &&
+      (n.parentGroup || null) === (subject.parentGroup || null) &&
+      (n.kind === 'group') === (subject.kind === 'group')).map(box)};
+  }
+  const {origin, peers} = drag.snap;
+  if (resize) {
+    dx=Math.max(200,Math.round(drag.w+dx))-drag.w;
+    dy=Math.max(120,Math.round(drag.h+dy))-drag.h;
+  }
+  const rect = resize ? {...origin, w:drag.w+dx, h:drag.h+dy} : {...origin, x:origin.x+dx, y:origin.y+dy};
+  const anchors = resize ? [[1,1],[1,0],[1,.5]] : [[0,0],[1,1],[.5,.5],[0,1],[1,0]];
+  const k = S.view.k;
+  function match(axis, size, cross, span){
+    const id = 'snap-guide-'+axis;
+    let line = document.getElementById(id), best;
+    if (!free) for (const peer of peers) {
+      const gap = Math.max(0, peer[cross]-rect[cross]-rect[span], rect[cross]-peer[cross]-peer[span]);
+      if (gap*k > 600) continue;
+      for (const [from,to] of anchors) {
+        const at = peer[axis]+to*peer[size];
+        const delta = at-rect[axis]-from*rect[size];
+        if (resize && rect[size]+delta < (size==='w' ? 200 : 120)) continue;
+        if (Math.abs(delta)*k > 6) continue;
+        if (!best || Math.abs(delta)<Math.abs(best.delta) ||
+            (Math.abs(delta)===Math.abs(best.delta) && gap<best.gap)) best={delta,at,peer,gap};
+      }
+    }
+    if (!best) { line?.remove(); return 0; }
+    if (!line) {
+      line = document.createElement('div'); line.id=id; line.className='snap-guide'; world.appendChild(line);
+    }
+    const start=Math.min(rect[cross],best.peer[cross])-8/k;
+    const end=Math.max(rect[cross]+rect[span],best.peer[cross]+best.peer[span])+8/k;
+    Object.assign(line.style,axis==='x' ?
+      {left:best.at+'px',top:start+'px',width:1/k+'px',height:end-start+'px'} :
+      {top:best.at+'px',left:start+'px',height:1/k+'px',width:end-start+'px'});
+    return best.delta;
+  }
+  return [dx+match('x','w','y','h'),dy+match('y','h','x','w')];
+}
+stage.addEventListener('lostpointercapture', () => {
+  clearSnapGuides();
+  if (drag?.mode === 'resize') {
+    const g=byId(drag.id);
+    if (g) { g.w=drag.w; g.h=drag.h; renderNode(g); }
+    drag=null; return;
+  }
+  if (drag?.mode !== 'move') return;
+  for (const o of drag.orig) {
+    const n=byId(o.id);
+    if (n) { n.x=o.x; n.y=o.y; renderNode(n); }
+  }
+  drag=null; drawEdges(); drawMini();
+});
 stage.addEventListener('pointermove', e => {
   if (!drag) return;
   if (drag.mode==='pan') { const dx=e.clientX-drag.sx, dy=e.clientY-drag.sy; if(Math.abs(dx)+Math.abs(dy)>3) drag.moved=true; S.view.x=drag.vx+dx; S.view.y=drag.vy+dy; applyView(); }
   else if (drag.mode==='move') {
-    const dx=(e.clientX-drag.sx)/S.view.k, dy=(e.clientY-drag.sy)/S.view.k; if(Math.abs(dx)+Math.abs(dy)>2) drag.moved=true;
-    for (const o of drag.orig){ const m=byId(o.id); m.x=Math.round(o.x+dx); m.y=Math.round(o.y+dy); const el=document.getElementById('n_'+m.id); el.style.left=m.x+'px'; el.style.top=m.y+'px'; }
-    drawEdges();
+    const mx=e.clientX-drag.sx, my=e.clientY-drag.sy;
+    if (!drag.moved && Math.hypot(mx,my)<3) return;
+    drag.moved=true;
+    const [dx,dy]=snapDrag(mx/S.view.k,my/S.view.k,e.altKey);
+    for (const o of drag.orig){ const m=byId(o.id); m.x=o.x+dx; m.y=o.y+dy; const el=document.getElementById('n_'+m.id); el.style.left=m.x+'px'; el.style.top=m.y+'px'; }
+    if (drag.edgeSnapshot !== renderedEdges) {
+      const ids = new Set(drag.ids);
+      drag.edges = renderedEdges.filter(edge => ids.has(edge.from.id) || ids.has(edge.to.id));
+      drag.edgeSnapshot = renderedEdges;
+    }
+    for (const edge of drag.edges) {
+      const {d,mx,my} = edgePath(edge.from,edge.to);
+      edge.path.setAttribute('d',d);
+      edge.hit.setAttribute('d',d);
+      if (edge.label) {
+        edge.label.setAttribute('x',mx);
+        edge.label.setAttribute('y',my-6);
+      }
+    }
   }
-  else if (drag.mode==='resize') { const g=byId(drag.id); g.w=Math.max(200, Math.round(drag.w+(e.clientX-drag.sx)/S.view.k)); g.h=Math.max(120, Math.round(drag.h+(e.clientY-drag.sy)/S.view.k)); renderNode(g); }
+  else if (drag.mode==='resize') {
+    const [dx,dy]=snapDrag((e.clientX-drag.sx)/S.view.k,(e.clientY-drag.sy)/S.view.k,e.altKey);
+    const g=byId(drag.id);
+    g.w=drag.w+dx; g.h=drag.h+dy;
+    const el=document.getElementById('n_'+g.id);
+    el.style.width=g.w+'px'; el.style.height=g.h+'px';
+  }
   else if (drag.mode==='link') {
-    const src=byId(drag.from), p=toWorld(e.clientX,e.clientY); const x1=src.x+(src.w||NODE_W), y1=src.y+PORT_Y; const dx=Math.max(60,Math.abs(p.x-x1)/2);
+    const src=byId(drag.from), p=toWorld(e.clientX,e.clientY); const x1=src.x+(nodeWidth(src)), y1=src.y+PORT_Y; const dx=Math.max(60,Math.abs(p.x-x1)/2);
     const t=$('#tempEdge'); t.style.display=''; t.setAttribute('d',`M${x1},${y1} C${x1+dx},${y1} ${p.x-dx},${p.y} ${p.x},${p.y}`);
     document.querySelectorAll('.node.droptarget').forEach(x=>x.classList.remove('droptarget'));
     const over = document.elementsFromPoint(e.clientX,e.clientY).find(x=>x.classList&&x.classList.contains('node')); if(over && over.id!=='n_'+drag.from) over.classList.add('droptarget');
@@ -1231,7 +1551,8 @@ stage.addEventListener('pointermove', e => {
 });
 stage.addEventListener('pointerup', e => {
   if (!drag) return;
-  const d = drag; drag = null; stage.classList.remove('panning');
+  clearSnapGuides();
+  const d = drag; drag = null; stage.classList.remove('panning','resize-corner');
   if (d.mode==='pan' && !d.moved) { S.sel=null; S.selEdge=null; closeSide(); highlight(); }
   if (d.mode==='move') { if (d.moved) { markDirty(); drawMini(); } else select(d.clickId); }
   if (d.mode==='resize') markDirty();
@@ -1278,7 +1599,7 @@ function deleteNode(id){
   S.sel=null; closeSide(); renderAll(); markDirty();
 }
 function openCanvasMenu(e){
-  if (e.target.closest('.node,.group .gh,.group .rz,#edges path.hit')) return;
+  if (e.target.closest('.node,.group .gh,#edges path.hit')) return;
   e.preventDefault();
   S.addAt = toWorld(e.clientX,e.clientY);
   openMenu('#addMenu', e.clientX, e.clientY);
@@ -1292,6 +1613,7 @@ function addNode(o){
   if (!S.project) return toast('先新建或选择一个工程');
   const n = Object.assign({ id:uid(o.kind==='group'?'g':'n'), kind:'text', title:'未命名', x:0, y:0, status:'draft', refs:[], versions:[], tags:[] }, o);
   n.x=Math.round(n.x); n.y=Math.round(n.y);
+  n.generatedLayout = {x:n.x, y:n.y, w:n.w, h:n.h};
   S.project.nodes.push(n); renderNode(n); drawEdges(); markDirty(); select(n.id); return n;
 }
 // 新生成节点沿用工程里最近一个同类节点的模型和参数
@@ -1303,10 +1625,11 @@ const ADD_ITEMS = [
   { key:'v', kind:'video', label:'视频生成', sub:'首帧 + 提示词生成镜头', run(){ const p=addAt(), g=lastGen('video')||{model:'',params:{ratio:'16:9',resolution:'720p',duration:5}}; addNode({kind:'video', title:'新视频', x:p.x, y:p.y, gen:{tool:'video', model:g.model, prompt:'', params:g.params}}); } },
   { key:'u', kind:'upload', label:'上传素材', sub:'图片、视频、音频或文档', run(){ S.uploadAt = addAt(); $('#fileIn').click(); } },
   { sep:true },
-  { key:'g', kind:'group', label:'分组', sub:'把相关节点框在一起', run(){ const p=addAt(); addNode({kind:'group', title:'新分组', x:p.x-100, y:p.y-60, w:700, h:420}); } },
+  { key:'g', kind:'group', label:'新建分组', sub:'在此处添加一个分组框', run(){ const p=addAt(); addNode({kind:'group', title:'新分组', x:p.x-100, y:p.y-60, w:700, h:420}); } },
 ];
 const KCOLOR = { text:'--text-k', image:'--image-k', video:'--video-k', upload:'--audio-k', group:'--t2' };
-$("#addMenu").innerHTML = '<div class="mh">添加节点</div>' + ADD_ITEMS.map((it,i)=> it.sep ? '<div class="msep"></div>' : `<button class="mi" data-i="${i}"><span class="mic" style="color:var(${KCOLOR[it.kind]})">${ICON[it.kind==='upload'?'upload':it.kind]}</span><span class="mt">${it.label}<small>${it.sub}</small></span><kbd>${it.key.toUpperCase()}</kbd></button>`).join('') + '<div class="msep"></div><button class="mi" id="arrange">按分组纵向整理</button>';
+$("#addMenu").innerHTML = '<div class="mh">添加节点</div>' + ADD_ITEMS.map((it,i)=> it.sep ? '<div class="msep"></div>' : `<button class="mi" data-i="${i}"><span class="mic" style="color:var(${KCOLOR[it.kind]})">${ICON[it.kind==='upload'?'upload':it.kind]}</span><span class="mt">${it.label}<small>${it.sub}</small></span><kbd>${it.key.toUpperCase()}</kbd></button>`).join('') + '<div class="msep"></div><button class="mi" id="arrange">按生成分组整理</button><button class="mi" id="undoLayout">撤销上次整理</button>';
+$('#undoLayout').onclick = () => { closeMenus(); undoLayout(); };
 $('#arrange').onclick = () => { closeMenus(); arrangeNodes(); };
 $('#addMenu').querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>{ closeMenus(); ADD_ITEMS[+b.dataset.i].run(); });
 
@@ -1451,7 +1774,7 @@ function refCard(s, role, i){
   return `<div class="refc" data-go="${esc(s.id)}" ${i!=null?`data-ri="${i}" title="双击修改用途"`:''}>${th}<div class="nm">${esc(s.title)}</div><div class="rl">${esc(role||'')}</div>${i!=null?`<button class="rm" data-unref="${i}" title="取消引用">✕</button>`:''}</div>`;
 }
 function openSide(id, keepScroll){
-  const n = byId(id); if(!n) return closeSide();
+  const n = byId(id); if(!n || n.kind==='group') return closeSide();
   if (n.sourceId) {
     const source = byId(n.sourceId);
     side.innerHTML = `<div class="shd">${kindBadge(source?.kind || 'text')}<b>${esc(n.title)}</b><button class="icon" id="sClose" title="关闭">${ICON.close}</button></div>
@@ -1473,10 +1796,7 @@ function openSide(id, keepScroll){
   const nv = (n.versions||[]).length;
   let main = '';
 
-  if (n.kind==='group') {
-    const inside = nodes().filter(m => m.kind!=='group' && m.x>=n.x && m.y>=n.y && m.x < n.x+(n.w||600) && m.y < n.y+(n.h||400));
-    main = `<div class="sec">分组内 · ${inside.length} 个节点</div><div class="refgrid">${inside.map(m=>refCard(m,'')).join('')}</div>`;
-  } else {
+  {
     // 预览
     if (isMedia) {
       let pv = '';
@@ -1646,7 +1966,7 @@ function drawMini(){
   for (const n of nodes()) {
     if (n.kind==='group'){ mctx.strokeStyle='rgba(255,255,255,.12)'; mctx.strokeRect(n.x*s+ox, n.y*s+oy, (n.w||600)*s, (n.h||400)*s); continue; }
     mctx.fillStyle = n.id===S.sel ? '#e9a23b' : css.getPropertyValue((KIND[n.kind]||KIND.text)[1]).trim();
-    mctx.fillRect(n.x*s+ox, n.y*s+oy, Math.max(3,(n.w||NODE_W)*s), Math.max(3,nodeH(n)*s));
+    mctx.fillRect(n.x*s+ox, n.y*s+oy, Math.max(3,(nodeWidth(n))*s), Math.max(3,nodeH(n)*s));
   }
   mctx.strokeStyle='rgba(255,255,255,.55)'; mctx.lineWidth=2; mctx.strokeRect(vx0*s+ox, vy0*s+oy, (vx1-vx0)*s, (vy1-vy0)*s);
 }

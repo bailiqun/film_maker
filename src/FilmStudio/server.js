@@ -98,8 +98,19 @@ function withLock(id, fn) {
   locks.set(id, next.catch(() => {}));
   return next;
 }
+const geometryKeys = ['x', 'y', 'w', 'h'];
+function geometry(node) {
+  return Object.fromEntries(geometryKeys.filter(k => node[k] !== undefined).map(k => [k, node[k]]));
+}
+function withGeneratedLayout(project) {
+  const previous = new Map((project.layoutUndo || []).map(change => [change.id, change.before]));
+  for (const node of project.nodes || []) {
+    node.generatedLayout ??= geometry(previous.get(node.id) || node);
+  }
+  return project;
+}
 async function loadProject(id) {
-  try { return JSON.parse(await fsp.readFile(inProject(id, 'project.json'), 'utf8')); }
+  try { return withGeneratedLayout(JSON.parse(await fsp.readFile(inProject(id, 'project.json'), 'utf8'))); }
   catch (e) { if (e.code === 'ENOENT') throw err('工程不存在：' + id, 404); throw e; }
 }
 async function saveProject(id, p) {
@@ -180,7 +191,8 @@ function insideGroup(g, n) { return n.kind !== 'group' && n.x >= g.x && n.y >= g
 function autoPlace(p, node, groupId) {
   const groups = p.nodes.filter(n => n.kind === 'group');
   const right = p.nodes.length ? Math.max(...p.nodes.map(n => n.x + (n.w || (n.kind === 'group' ? 620 : NODE_W)))) : -90;
-  if (node.kind === 'group') {
+  let g = groups.find(n => n.id === (groupId || node.parentGroup));
+  if (node.kind === 'group' && !g) {
     node.x ??= right + 90;
     node.y ??= -20;
     node.w ||= 340;
@@ -189,7 +201,6 @@ function autoPlace(p, node, groupId) {
   }
   const titles = { text: '文档', image: '图片资产', video: '视频 / 镜头', audio: '声音' };
   const title = titles[node.kind];
-  let g = groups.find(n => n.id === groupId);
   if (!g) {
     g = groups.find(n => n.autoKind === node.kind || n.title === title);
     if (!g) {
@@ -198,13 +209,50 @@ function autoPlace(p, node, groupId) {
       p.nodes.unshift(g);
     }
   }
-  const members = p.nodes.filter(n => insideGroup(g, n));
-  const sections = groups.filter(n => n.parentGroup === g.id);
-  node.x ??= g.x + 26;
-  node.y ??= Math.max(g.y + 30, ...members.map(n => n.y + nodeHeightGuess(n) + 44),
-    ...sections.map(n => n.y + (n.h || 400) + 44));
-  g.w = Math.max(g.w || 620, node.x - g.x + (node.w || NODE_W) + 26);
-  g.h = Math.max(g.h || 400, node.y - g.y + nodeHeightGuess(node) + 44);
+  node.parentGroup = g.id;
+  const members = p.nodes.filter(n => n.parentGroup === g.id || (!n.parentGroup && insideGroup(g,n)));
+  const height = n => n.kind === 'group' ? n.h || 160 : nodeHeightGuess(n);
+  if (node.kind === 'group') {
+    node.w ||= 340;
+    node.h ||= 160;
+  }
+  const cards = members.filter(n => n.kind !== 'group');
+  let line = [];
+  if (node.kind !== 'group' && (g.layout === 'rows' || node.layoutRow != null)) {
+    node.layoutRow ??= Math.max(0, ...cards.map(n => n.layoutRow ?? 0));
+    line = cards.filter(n => (n.layoutRow ?? 0) === node.layoutRow);
+    if (line.length && line.length % 4 === 0) line = [];
+    else line = line.slice(-((line.length % 4) || 4));
+  }
+  node.x ??= line.length ? Math.max(...line.map(n => n.x + (n.w || NODE_W))) + 24 : g.x + 26;
+  node.y ??= line.length ? line[0].y : Math.max(g.y + 48, ...members.map(n => n.y + height(n) + 48));
+  const descendants = parent => p.nodes.filter(n => n.parentGroup === parent.id ||
+    (!n.parentGroup && insideGroup(parent,n) && !groups.some(inner =>
+      inner.parentGroup === parent.id && insideGroup(inner,n))));
+  function shift(n, dx, dy){
+    const nested = n.kind === 'group' ? descendants(n) : [];
+    n.x += dx; n.y += dy;
+    for (const child of nested) shift(child, dx, dy);
+  }
+  let content = [node];
+  const visited = new Set();
+  while (g && !visited.has(g.id)) {
+    visited.add(g.id);
+    const oldW = g.w || 340, oldH = g.h || 160;
+    g.w = Math.max(oldW, ...content.map(n => n.x + (n.w || NODE_W) + 26 - g.x));
+    g.h = Math.max(oldH, ...content.map(n => n.y + height(n) + 32 - g.y));
+    const parent = groups.find(n => n.id === g.parentGroup);
+    if (parent && g.h > oldH) {
+      for (const sibling of descendants(parent).filter(n => n.id !== g.id && n.y >= g.y + oldH))
+        shift(sibling, 0, g.h - oldH);
+    }
+    if (!parent && g.w > oldW) {
+      for (const sibling of groups.filter(n => !n.parentGroup && n.x >= g.x + oldW))
+        shift(sibling, g.w - oldW, 0);
+    }
+    g = parent;
+    if (g) content = descendants(g);
+  }
 }
 
 // ---------- 静态文件（支持 Range） ----------
@@ -378,7 +426,7 @@ function summarizeNode(n, full) {
   return o;
 }
 function cleanNodeInput(node) {
-  const allowed = ['id', 'kind', 'title', 'status', 'tags', 'text', 'file', 'gen', 'refs', 'notes', 'x', 'y', 'w', 'h'];
+  const allowed = ['id', 'kind', 'title', 'status', 'tags', 'text', 'file', 'gen', 'refs', 'notes', 'parentGroup', 'layout', 'layoutRow', 'x', 'y', 'w', 'h'];
   const o = {}; for (const k of allowed) if (node[k] !== undefined) o[k] = node[k];
   if (o.kind && !['text', 'image', 'video', 'audio', 'group'].includes(o.kind)) throw err('kind 只能是 text|image|video|audio|group');
   if (o.status && !['draft', 'review', 'approved', 'rejected'].includes(o.status)) throw err('status 只能是 draft|review|approved|rejected');
@@ -389,6 +437,19 @@ async function upsertNode(id, input, group, reason, actor = 'claude') {
   const node = cleanNodeInput(input || {});
   const res = await mutate(id, async p => {
     let n = node.id && p.nodes.find(x => x.id === node.id);
+    const original = new Map(p.nodes.map(item => [item.id, geometry(item)]));
+    const parentId = group || node.parentGroup;
+    if (parentId) {
+      let parent = p.nodes.find(item => item.kind === 'group' && item.id === parentId);
+      if (!parent) throw err('分组不存在：' + parentId);
+      const seen = new Set([node.id]);
+      while (parent) {
+        if (seen.has(parent.id)) throw err('分组不能循环嵌套');
+        seen.add(parent.id);
+        parent = p.nodes.find(item => item.id === parent.parentGroup);
+      }
+      node.parentGroup = parentId;
+    }
     const created = !n;
     if (created) {
       n = Object.assign({ id: node.id || ((node.kind === 'group' ? 'g' : 'n') + Math.random().toString(36).slice(2, 8)), kind: 'text', title: '未命名', status: 'draft', refs: [], versions: [], tags: [] }, node);
@@ -402,6 +463,15 @@ async function upsertNode(id, input, group, reason, actor = 'claude') {
       n._changed = before !== JSON.stringify({ s: n.status, p: n.gen && n.gen.prompt, notes: n.notes });
     }
     for (const r of n.refs || []) if (!p.nodes.some(x => x.id === r.id)) throw err(`引用的节点不存在：${r.id}`);
+    // Record exactly what generation placed, including groups shifted by new assets.
+    for (const item of p.nodes) {
+      const old = original.get(item.id);
+      if (!old) item.generatedLayout = geometry(item);
+      else for (const key of geometryKeys) {
+        if (old[key] !== item[key] || (item === n && node[key] !== undefined))
+          item.generatedLayout[key] = item[key];
+      }
+    }
     const out = { id: n.id, created, x: n.x, y: n.y }; delete n._changed; return out;
   });
   await appendEvent(id, { actor, type: res.created ? 'node_created' : 'node_updated', node: res.id, summary: `${res.created ? '新建' : '更新'}「${input.title || res.id}」${reason ? '：' + reason : ''}`, fields: Object.keys(node).filter(k => !['x', 'y'].includes(k)) });
@@ -525,7 +595,7 @@ async function route(req, res) {
     }
     if (!sub && req.method === 'GET') {
       const st = await fsp.stat(pj);
-      return send(res, 200, { mtime: st.mtimeMs, project: JSON.parse(await fsp.readFile(pj, 'utf8')) });
+      return send(res, 200, { mtime: st.mtimeMs, project: await loadProject(id) });
     }
     if (!sub && req.method === 'PUT') {
       const body = JSON.parse((await readBody(req)).toString());
@@ -533,6 +603,8 @@ async function route(req, res) {
         const old = await loadProject(id);
         const st = await fsp.stat(pj);
         if (body.baseMtime && Math.abs(st.mtimeMs - body.baseMtime) > 1) return { conflict: true, mtime: st.mtimeMs };
+        const prior = new Map(old.nodes.map(n => [n.id, n.generatedLayout]));
+        for (const n of body.project.nodes) n.generatedLayout = prior.get(n.id) || n.generatedLayout || geometry(n);
         const mtime = await saveProject(id, body.project);
         for (const ev of diffEvents(old, body.project)) await appendEvent(id, Object.assign({ actor: 'user' }, ev));
         return { mtime };
