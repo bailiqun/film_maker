@@ -126,10 +126,11 @@ kbd{font:11px ui-monospace,Menlo,monospace;background:var(--s3);border:1px solid
 #palette .pempty{padding:22px;text-align:center;color:var(--t3)}
 
 /* 画布 */
-#stage{position:fixed;inset:0;overflow:hidden;cursor:default;background-color:var(--bg);background-image:radial-gradient(color-mix(in srgb,var(--dot) var(--grid-strength,100%),transparent) 1.1px,transparent 1.1px)}
+#stage{position:fixed;inset:0;overflow:hidden;cursor:default;background-color:var(--bg)}
+#canvasGrid{position:absolute;inset:0;pointer-events:none;background-image:radial-gradient(color-mix(in srgb,var(--dot) var(--grid-strength,100%),transparent) 1.1px,transparent 1.1px)}
 .snap-guide{position:absolute;pointer-events:none;z-index:100;background:#71dbff}
 #stage.panning{cursor:grabbing}
-#world{position:absolute;left:0;top:0;transform-origin:0 0}
+#world{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
 #edges{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none}
 #edges path.e{fill:none;stroke:rgba(255,255,255,.16);stroke-width:1.5;transition:stroke .15s,opacity .15s}
 #edges path.hit{fill:none;stroke:transparent;stroke-width:14;pointer-events:stroke;cursor:pointer}
@@ -141,6 +142,18 @@ kbd{font:11px ui-monospace,Menlo,monospace;background:var(--s3);border:1px solid
 #edges text.hl{opacity:1;fill:var(--accent)}
 #edges path.temp{fill:none;stroke:var(--accent);stroke-width:2;stroke-dasharray:6 5}
 
+#stage.gpu-camera-moving.gpu-overview #world{content-visibility:hidden}
+#stage.gpu-camera-moving #edges{visibility:hidden}
+.scene-gpu{position:absolute;top:0;left:0;transform-origin:0 0;pointer-events:none}
+#stage[data-renderer] .group{background:transparent}
+#stage[data-renderer] #edges path.hit{stroke:none}
+#stage[data-renderer] #edges path.e{visibility:hidden}
+#stage.gpu-overview .node{background:transparent;box-shadow:none}
+#stage.gpu-overview .node:not(.sel):not(.match){border-color:transparent}
+#stage[data-renderer] .node.gpu-compact{content-visibility:hidden;height:var(--gpu-height)}
+#stage[data-renderer] .gpu-offscreen,#stage.gpu-overview .node > *{visibility:hidden}
+#stage.gpu-overview .node .port{visibility:visible}
+#stage.gpu-overview .node.sel,#stage.gpu-overview .node.match{outline:4px solid var(--accent)}
 /* 节点卡片 */
 .node{position:absolute;width:280px;background:var(--s1);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:0 8px 30px rgba(0,0,0,.35);user-select:none;transition:border-color .15s,box-shadow .15s,opacity .15s}
 .node:hover{border-color:var(--line2)}
@@ -404,7 +417,7 @@ th,td{border-color:var(--line)}
 </style>
 </head>
 <body>
-<div id="stage"><div id="world"><svg id="edges"></svg></div></div>
+<div id="stage"><div id="canvasGrid"></div><div id="world"><svg id="edges"></svg></div></div>
 
 <header id="tbL" class="float">
   <div class="brand"><span class="logo"></span>FilmStudio</div>
@@ -461,6 +474,7 @@ th,td{border-color:var(--line)}
 <div id="toast"></div>
 <div class="dropzone" id="dz">松开以导入到当前工程</div>
 
+<script src="/app/canvas-backend.js"></script>
 <script>
 'use strict';
 // ---------- 工具 ----------
@@ -608,17 +622,26 @@ async function loadTexts(previousTexts){
 const textOf = n => n.file && TEXT_EXT.test(n.file) ? (S.texts[n.file] || '') : (n.text || '');
 
 // ---------- 视图变换 ----------
-const stage = $('#stage'), world = $('#world'), svg = $('#edges');
+const grid = $('#canvasGrid'), stage = $('#stage'), world = $('#world'), svg = $('#edges');
+let scheduleScene = () => {};
+const nodeResizeObserver = new ResizeObserver(()=>scheduleScene(true));
 function applyView(){
+  scheduleScene();
   const {x,y,k} = S.view;
+  if(stage.dataset.renderer && nodes().length>=500){
+    stage.classList.add('gpu-camera-moving');
+    clearTimeout(applyView.overlayTimer);
+    applyView.overlayTimer=setTimeout(()=>stage.classList.remove('gpu-camera-moving'),120);
+  }
   world.style.transform = `translate(${x}px,${y}px) scale(${k})`;
   // Keep the grid sparse in screen space and fade it out in the overview.
   const gridSpacing = Math.max(18, 22*k);
   const gridStrength = Math.min(1, Math.max(0, (k - .2)/.5));
-  stage.style.backgroundSize = `${gridSpacing}px ${gridSpacing}px`;
-  stage.style.backgroundPosition = `${x}px ${y}px`;
-  stage.style.setProperty('--grid-strength', `${gridStrength*100}%`);
-  $('#zoomInfo').textContent = Math.round(k*100)+'%';
+  grid.style.backgroundSize = `${gridSpacing}px ${gridSpacing}px`;
+  grid.style.backgroundPosition = `${x}px ${y}px`;
+  grid.style.setProperty('--grid-strength', `${gridStrength*100}%`);
+  const label = Math.round(k*100)+'%';
+  if ($('#zoomInfo').textContent !== label) $('#zoomInfo').textContent = label;
   if (S.pid) { clearTimeout(applyView._t); applyView._t = setTimeout(()=>localStorage.setItem('fs:view:'+S.pid, JSON.stringify(S.view)), 300); }
   drawMini();
 }
@@ -1231,6 +1254,7 @@ function openFilmTimeline(){
 
 // ---------- 渲染 ----------
 function renderAll(){
+  nodeResizeObserver.disconnect();
   world.querySelectorAll('.node,.group').forEach(el => el.remove());
   for (const n of nodes()) if (n.kind === 'group') renderNode(n);
   for (const n of nodes()) if (n.kind !== 'group') renderNode(n);
@@ -1238,7 +1262,9 @@ function renderAll(){
 }
 function kindBadge(kind){ const [t,v]=KIND[kind]||KIND.text; return `<span class="k" style="color:var(${v})">${ICON[kind]||t}</span>`; }
 function renderNode(n){
+  scheduleScene(true);
   let el = document.getElementById('n_'+n.id);
+  el?.classList.remove('gpu-compact');
   const fresh = !el || el.classList.contains('group') !== (n.kind === 'group');
   if (fresh && el) el.remove();
   const mark = () => {
@@ -1254,7 +1280,7 @@ function renderNode(n){
     el.innerHTML = `<div class="gh">${esc(n.title||'分组')}</div>`;
     return el;
   }
-  if (fresh) { el = document.createElement('div'); el.className='node'; el.id='n_'+n.id; world.appendChild(el); bindNode(el, n); }
+  if (fresh) { el = document.createElement('div'); el.className='node'; el.id='n_'+n.id; world.appendChild(el); nodeResizeObserver.observe(el); bindNode(el, n); }
   mark();
   el.style.left=n.x+'px'; el.style.top=n.y+'px'; el.style.width=(nodeWidth(n))+'px';
   el.classList.toggle('reference', !!n.sourceId);
@@ -1280,10 +1306,11 @@ function renderNode(n){
     return el;
   }
   let media = '';
+  const preload = !stage.dataset.gpuUnavailable && nodes().length>=500 ? 'none' : 'metadata';
   const emptyBox = (label) => `<div class="media"><div class="empty">${ICON[n.kind]||''}<span>${label}</span></div></div>`;
   const pending = n.gen && n.gen.tool ? '待生成' : null;
   if (n.kind==='image') media = emptyBox(pending||'无图片');
-  if (n.kind==='video') media = n.file ? `<div class="media"><video src="${esc(fileUrl(n.file))}#t=0.1" muted preload="metadata" loop playsinline></video></div>` : emptyBox(pending||'无视频');
+  if (n.kind==='video') media = n.file ? `<div class="media"><video src="${esc(fileUrl(n.file))}#t=0.1" muted preload="${preload}" loop playsinline></video></div>` : emptyBox(pending||'无视频');
   if (n.kind==='audio') media = n.file ? `<div class="media"><audio src="${esc(fileUrl(n.file))}" controls preload="none"></audio></div>` : emptyBox(pending||'无音频');
   const nv = (n.versions||[]).length;
   let body = '', meta = '';
@@ -1352,6 +1379,7 @@ function drawEdges(){
 function ancestors(id, acc=new Set()){ const n=byId(id); if(!n) return acc; for(const r of n.refs||[]) if(!acc.has(r.id)){ acc.add(r.id); ancestors(r.id, acc);} return acc; }
 function descendants(id, acc=new Set()){ for(const n of nodes()) if((n.refs||[]).some(r=>r.id===id) && !acc.has(n.id)){ acc.add(n.id); descendants(n.id, acc);} return acc; }
 function highlight(){
+  scheduleScene(true);
   if (!S.project) return;
   const q = S.search.trim().toLowerCase();
   const selected = byId(S.sel);
@@ -1515,6 +1543,7 @@ stage.addEventListener('pointermove', e => {
   if (!drag) return;
   if (drag.mode==='pan') { const dx=e.clientX-drag.sx, dy=e.clientY-drag.sy; if(Math.abs(dx)+Math.abs(dy)>3) drag.moved=true; S.view.x=drag.vx+dx; S.view.y=drag.vy+dy; applyView(); }
   else if (drag.mode==='move') {
+    scheduleScene(true);
     const mx=e.clientX-drag.sx, my=e.clientY-drag.sy;
     if (!drag.moved && Math.hypot(mx,my)<3) return;
     drag.moved=true;
@@ -1536,6 +1565,7 @@ stage.addEventListener('pointermove', e => {
     }
   }
   else if (drag.mode==='resize') {
+    scheduleScene(true);
     const [dx,dy]=snapDrag((e.clientX-drag.sx)/S.view.k,(e.clientY-drag.sy)/S.view.k,e.altKey);
     const g=byId(drag.id);
     g.w=drag.w+dx; g.h=drag.h+dy;
@@ -1956,7 +1986,8 @@ $('#tlBtn').onclick = () => { const tl=$('#tl'); const on=tl.classList.toggle('o
 const mini = $('#mini'), mctx = mini.getContext('2d');
 let miniMap = null;
 function drawMini(){
-  const W=mini.width, H=mini.height; mctx.clearRect(0,0,W,H); if(!S.project || !mini.classList.contains('open')) return;
+  if(!mini.classList.contains('open')) return;
+  const W=mini.width, H=mini.height; mctx.clearRect(0,0,W,H); if(!S.project) return;
   const b = bounds(nodes()); if(!b) return;
   const r = stage.getBoundingClientRect();
   const vx0=-S.view.x/S.view.k, vy0=-S.view.y/S.view.k, vx1=vx0+r.width/S.view.k, vy1=vy0+r.height/S.view.k;
@@ -1977,6 +2008,7 @@ mini.addEventListener('pointerdown', e => {
 });
 window.addEventListener('resize', applyView);
 
+startCanvasBackend({world, svg, stage, view:()=>S.view, scene:()=>({nodes:nodes(),edges:renderedEdges,width:nodeWidth,height:nodeH,port:PORT_Y})}).then(schedule=>{scheduleScene=schedule;schedule(true);});
 loadProjects().catch(e => toast('连接本地服务失败：'+e.message, 8000));
 
 </script>
