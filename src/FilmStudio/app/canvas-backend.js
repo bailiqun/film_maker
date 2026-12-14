@@ -63,8 +63,7 @@ async function startCanvasBackend({world, svg, stage, scene, view}) {
       draw(v,count){gl.viewport(0,0,canvas.width,canvas.height);gl.clear(gl.COLOR_BUFFER_BIT);gl.uniform4fv(cam,v.subarray(0,4));gl.uniform1f(scale,v[4]);gl.drawArrays(gl.TRIANGLES,0,count);},
       dispose(){gl.deleteBuffer(buf);gl.deleteProgram(program);}};
   }
-  let active,canvas,dirty=true,frame=0,edgeCount=0,total=0;
-  const colors={image:[.27,.45,.42,1],video:[.38,.32,.48,1],audio:[.29,.36,.51,1],text:[.46,.40,.29,1]};
+  let active,canvas,dirty=true,frame=0,vertexCount=0;
   let cards=[];
   function rebuild(){
     const {nodes,edges,width,height,port}=scene(), vertices=[];
@@ -113,25 +112,20 @@ async function startCanvasBackend({world, svg, stage, scene, view}) {
       }
       stroke(x,y,x+bend,y,end-bend,ey,end,ey,0);
     }
-    edgeCount=vertices.length/6;
     cards=[];
     for(const n of nodes){
       if(n.kind==='group')continue;
       const x=n.x,y=n.y,right=x+width(n),bottom=y+height(n);
       const el=document.getElementById('n_'+n.id);
       if(el)cards.push({el,x,y,right,bottom,compact:el.classList.contains('gpu-compact'),hidden:el.classList.contains('gpu-offscreen'),media:el.querySelector('video[preload=none],audio[preload=none]')});
-      const color=colors[n.kind]||colors.text;
-      quad([x,y],[right,y],[right,bottom],[x,bottom],el?.classList.contains('dim')?[...color.slice(0,3),.3]:color);
     }
-    total=vertices.length/6;active.upload(new Float32Array(vertices));dirty=false;
+    vertexCount=vertices.length/6;active.upload(new Float32Array(vertices));dirty=false;
   }
   function render(){
     frame=0;if(!active)return;
     try {
       const {x,y,k}=view(),w=stage.clientWidth,h=stage.clientHeight;
       if(!w||!h)return;
-      const overview=k<.18;
-      stage.classList.toggle('gpu-overview',overview);
       canvas.style.width=w+'px';canvas.style.height=h+'px';
       const pw=Math.round(w*devicePixelRatio),ph=Math.round(h*devicePixelRatio);
       if(canvas.width!==pw||canvas.height!==ph){canvas.width=pw;canvas.height=ph;}
@@ -139,22 +133,26 @@ async function startCanvasBackend({world, svg, stage, scene, view}) {
       const margin=180;
       for(const card of cards){
         const outside=cards.length>=500 && (card.right*k+x < -margin || card.x*k+x > w+margin || card.bottom*k+y < -margin || card.y*k+y > h+margin);
-        const compact=cards.length>=500 && (outside || overview);
-        if(!compact && card.media){card.media.preload='metadata';card.media=null;}
-        if(compact!==card.compact){
-          if(compact)card.el.style.setProperty('--gpu-height',(card.bottom-card.y)+'px');
-          card.el.classList.toggle('gpu-compact',compact);card.compact=compact;
+        if(!outside && card.media){card.media.preload='metadata';card.media=null;}
+        if(outside!==card.compact){
+          if(outside)card.el.style.setProperty('--gpu-height',(card.bottom-card.y)+'px');
+          card.el.classList.toggle('gpu-compact',outside);card.compact=outside;
         }
         if(card.hidden!==outside){card.el.classList.toggle('gpu-offscreen',outside);card.hidden=outside;}
       }
-      active.draw(new Float32Array([x,y,w,h,k,0,0,0]),overview?total:edgeCount);
+      active.draw(new Float32Array([x,y,w,h,k,0,0,0]),vertexCount);
     }catch(error){console.warn('Canvas renderer',error);fallback();}
   }
-  function schedule(change=false){dirty ||= change;if(active&&!frame)frame=requestAnimationFrame(render);}
+  function schedule(change=false,immediate=false){
+    dirty ||= change;
+    if(!active)return;
+    if(immediate){cancelAnimationFrame(frame);render();}
+    else if(!frame)frame=requestAnimationFrame(render);
+  }
   let next=0;
   async function fallback(){
     const old=active;active=null;old?.dispose();canvas?.remove();
-    delete stage.dataset.renderer;stage.classList.remove('gpu-overview');
+    delete stage.dataset.renderer;
     while(next<2){
       const index=next++,candidate=document.createElement('canvas');
       candidate.className='scene-gpu';candidate.setAttribute('aria-hidden','true');
