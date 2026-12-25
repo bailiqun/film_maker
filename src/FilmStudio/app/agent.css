@@ -1,7 +1,17 @@
 #agentLaunch,#agentPanel{position:fixed;z-index:24;background:#202021;color:#f1f1f2;border:1px solid #38383b;box-shadow:0 12px 44px #0005}
-#agentLaunch{bottom:14px;right:14px;height:36px;display:flex;align-items:center;gap:10px;padding:3px 3px 3px 13px;border:0;outline:none;border-radius:24px;background:#222224;box-shadow:0 2px 6px #0004;font:500 13px/18px -apple-system,BlinkMacSystemFont,sans-serif;color:#dedee0;-webkit-tap-highlight-color:transparent;touch-action:manipulation;user-select:none;cursor:pointer}
+#agentLaunch{bottom:14px;right:14px;height:36px;display:flex;align-items:center;gap:0;padding:4px;border:0;outline:none;border-radius:24px;background:#222224;box-shadow:0 2px 6px #0004;font:500 13px/18px -apple-system,BlinkMacSystemFont,sans-serif;color:#dedee0;-webkit-tap-highlight-color:transparent;touch-action:none;user-select:none;-webkit-user-select:none;cursor:pointer}
+#agentLaunch .agTab{display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;width:84px;opacity:1;transition:width 400ms cubic-bezier(.22,1.6,.36,1),opacity 150ms 55ms}
+#agentLaunch .agTab>span{flex:none}
+#agentLaunch.tab-right{flex-direction:row-reverse}
+#agentLaunch.dragging{cursor:grabbing;box-shadow:0 4px 14px #0006}
+#agentLaunch.dragging .agTab{width:0;opacity:0;transition:width 145ms ease-out,opacity 95ms ease-out}
+@media(prefers-reduced-motion:reduce){#agentLaunch .agTab,#agentLaunch.dragging .agTab{transition:none}}
 #agentLaunch:focus-visible{background:#323235}
-#agentLaunch img{width:28px;height:28px;border-radius:50%;pointer-events:none}
+#agentLaunch .agOrb{display:block;flex:none;width:28px;height:28px;border-radius:50%;overflow:hidden;pointer-events:none}
+/* Original orb loop: 48 vertically stacked frames over three seconds. */
+.agOrb img{display:block;width:100%;height:4800%;max-height:none;animation:agOrbFrames 3s steps(48,end) infinite}
+@keyframes agOrbFrames{to{transform:translateY(-100%)}}
+#agentLaunch[aria-expanded=true] .agOrb img{animation-play-state:paused}
 #agentLaunch .agBusyLabel{display:none;position:relative;padding-bottom:3px}
 #agentLaunch.creating .agIdleLabel{display:none}
 #agentLaunch.creating .agBusyLabel{display:block}
@@ -162,3 +172,45 @@ body[data-node-panel-front] #side.open + #sideGrip{z-index:27}
 #agentPanel header{cursor:grab;touch-action:none;user-select:none}
 #agentPanel header:active{cursor:grabbing}
 #agentPanel.positioned{right:auto;bottom:auto;left:clamp(0px,var(--chat-x),calc(100vw - min(420px,100vw - 24px)));top:clamp(0px,var(--chat-y),calc(100dvh - min(650px,100dvh - 85px)))}
+#agTaskBar{position:relative;flex:none;display:flex;align-items:center;gap:12px;margin:-7px 10px 0 4px;padding-bottom:9px;border-bottom:1px solid #ffffff0d}
+#agentTasks,#agTaskList button{display:flex;align-items:center;gap:8px;min-width:0;font:500 13px/20px system-ui;text-align:left}
+#agentTasks{padding:5px 7px;color:#c8c8cf;background:transparent;border-radius:8px}
+#agentTasks:hover,#agentTasks[aria-expanded=true]{background:#ffffff0d;color:#fff}
+#agentTasks>svg:first-child{width:15px;height:15px;color:#a5c7d7;flex:none}
+#agentTasks>svg:last-child{width:13px;height:13px;flex:none;color:#96969f}
+#agentTasks[aria-expanded=true]>svg:last-child{transform:rotate(180deg)}
+#agTaskBar span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#agRunning{display:flex;align-items:center;gap:6px;margin-left:auto;flex:none;font-size:11px;color:#91d8be}
+#agTaskBar .agTaskRef{display:inline-flex;align-items:center;vertical-align:middle;gap:4px;max-width:10em;padding:0 5px;border-radius:5px;background:#a5d7eb1a;color:#b9e3f4;font-size:12px}
+#agTaskBar .agTaskRef .k{display:inline-flex;width:14px;height:14px;flex:none}
+#agRunning::before,#agTaskList i{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:#707078}
+#agRunning::before,#agTaskList .running i{background:#72d6ac;box-shadow:0 0 0 3px #72d6ac12}
+#agTaskList{position:absolute;z-index:8;left:0;top:calc(100% - 5px);width:min(100%,340px);box-sizing:border-box;padding:5px;max-height:min(320px,42vh);overflow:auto;overscroll-behavior:contain;background:#29292c;border:1px solid #ffffff16;border-radius:14px;box-shadow:0 12px 36px #0006,0 2px 5px #0003}
+#agTaskList>div{padding:6px 10px;color:#a5a5ac;font-size:11px;font-weight:500}
+#agTaskList button{width:100%;padding:8px 11px;gap:11px;border-radius:9px;color:#ceced4}
+#agTaskList button[aria-current=true]{color:#f5f7fa;background:#ffffff0c}
+#agTaskList button:hover,#agTaskList button:focus-visible{background:#ffffff14;color:white;outline:none}
+#agTaskList button>svg{flex:none;margin-left:auto;color:#a5d7eb;width:15px;height:15px}
+#agTaskList button[aria-current=false]>svg{visibility:hidden}
+#agentHistory .assistant{min-width:0;overflow-wrap:anywhere}
+#agentHistory .assistant>*+*{margin-top:.75em}
+#agentHistory .assistant :is(h2,h3,h4,h5){font-size:1.08em;line-height:1.5;font-weight:650;margin:1.25em 0 .45em;color:#fafafa}
+#agentHistory .assistant :is(h2,h3){font-size:1.17em}
+#agentHistory .assistant blockquote{margin:.65em 0;padding:3px 12px;border-left:3px solid #809da9;color:#c4cdd2;white-space:pre-wrap}
+#agentHistory .assistant :is(ol,ul){margin:.6em 0;padding-left:1.65em}
+#agentHistory .assistant li+li{margin-top:.3em}
+#agentHistory .assistant :is(pre,.tblwrap){max-width:100%;overflow:auto;margin:.8em 0;border:1px solid #ffffff16;border-radius:9px;background:#19191b}
+#agentHistory .assistant pre{padding:12px;line-height:1.55;white-space:pre}
+#agentHistory .assistant pre code{background:none;padding:0}
+#agentHistory .assistant table{width:100%;font-size:13px;line-height:1.6;border-collapse:collapse}
+#agentHistory .assistant :is(th,td){padding:7px 9px;vertical-align:top;text-align:left;min-width:5em;white-space:normal;border:0;border-bottom:1px solid #ffffff12}
+#agentHistory .assistant th{background:#ffffff0b}
+#agentHistory .assistant hr{border:0;border-top:1px solid #ffffff20}
+#agentHistory .assistant>:first-child{margin-top:0}
+#agentHistory .assistant>:last-child{margin-bottom:0}
+
+#agentPanel .agNodeEdit {
+  border:0; background:transparent; padding:2px 0; color:#9bcdd1;
+  font:inherit; text-align:left; cursor:pointer;
+}
+#agentPanel .agNodeEdit:hover { color:#d4f8fb; text-decoration:underline; }

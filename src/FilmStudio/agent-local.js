@@ -1,4 +1,5 @@
 'use strict';
+const { createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { stat, access, readdir } = require('node:fs/promises');
 const { X_OK } = require('node:fs').constants;
@@ -12,7 +13,17 @@ async function discover() {
   const dirs = [...(process.env.PATH || '').split(path.delimiter), path.join(home,'.local/bin'), path.join(home,'.opencode/bin'), '/opt/homebrew/bin','/usr/local/bin'];
   const agents = {};
   for (const name of Object.keys(names)) {
-    const candidates = [process.env['FILMSTUDIO_' + name.toUpperCase() + '_BIN'], ...dirs.filter(Boolean).map(d => path.join(d,name))];
+    const candidates = [process.env['FILMSTUDIO_' + name.toUpperCase() + '_BIN']];
+    if (name === 'codex') {
+      // launchd doesn't inherit the desktop app's PATH.
+      candidates.push(process.env.CODEX_APP_RUNTIME_CLI_PATH);
+      if (process.platform === 'darwin') {
+        for (const root of ['/Applications', path.join(home, 'Applications')]) {
+          candidates.push(path.join(root, 'ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'));
+        }
+      }
+    }
+    candidates.push(...dirs.filter(Boolean).map(d => path.join(d,name)));
     const bundle = {codex:['orca/agent-runtimes/codex','bin/codex'], opencode:['ai.opencode.desktop/cli','opencode-cli']}[name];
     if (bundle) {
       const root = path.join(home,'Library/Application Support',bundle[0]);
@@ -32,7 +43,13 @@ const { orderedContent } = require('./agent-content');
 
 async function runLocal({file,mode,url,system,messages,tools,emit,signal,cwd,model,effort,images=[],parts,conversation,catalog=false}) {
   const prompt = JSON.stringify(messages);
-  const baseline=conversation?.codexThread ? conversation.codexTotalTokens : 0;
+  // Resuming a Codex thread can retain its original developer instructions.
+  // Replay the visible chat on mode changes, without carrying over the old tools.
+  const scope=mode==='codex' && conversation
+    ? createHash('sha256').update(JSON.stringify([system,tools.map(t=>t.name).sort()])).digest('hex')
+    : null;
+  const prior=scope && conversation.codexScope===scope ? conversation.codexThread : null;
+  const baseline=prior ? conversation.codexTotalTokens : 0;
   function input(formatImage,resumed=false,instructions=''){
     const inline=Array.isArray(parts) && parts.some(p=>Number.isInteger(p?.imageIndex)) && images.length;
     const previous=inline && !resumed && messages.length>1 ? JSON.stringify(messages.slice(0,-1))+'\n' : '';
@@ -123,12 +140,15 @@ async function runLocal({file,mode,url,system,messages,tools,emit,signal,cwd,mod
         const {data}=await request('model/list',{});
         return {efforts:data.find(m=>m.isDefault)?.supportedReasoningEfforts.map(e=>e.reasoningEffort) || [],models:data.filter(m=>!m.hidden).map(m=>({id:m.model,name:m.displayName,efforts:m.supportedReasoningEfforts.map(e=>e.reasoningEffort)}))};
       }
-      const prior=conversation?.codexThread;
       const options={cwd,...(model?{model}:{}),sandbox:'read-only',approvalPolicy:'never',developerInstructions:system};
       const {thread}=prior
         ? await request('thread/resume',{...options,threadId:prior})
         : await request('thread/start',{...options,ephemeral:!conversation});
-      if(conversation)conversation.codexThread=thread.id;
+      if(conversation){
+        conversation.codexThread=thread.id;
+        conversation.codexScope=scope;
+        if(!prior)conversation.codexTotalTokens=0;
+      }
       await request('turn/start',{threadId:thread.id,...(effort?{effort}:{}),input:input(i=>({type:'image',url:'data:'+i.mime+';base64,'+i.data}),!!prior)});
     } else {
       await request('initialize',{protocolVersion:1,clientCapabilities:{}});

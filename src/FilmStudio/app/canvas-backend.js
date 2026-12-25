@@ -64,6 +64,13 @@ async function startCanvasBackend({world, svg, stage, scene, view}) {
       dispose(){gl.deleteBuffer(buf);gl.deleteProgram(program);}};
   }
   let active,canvas,dirty=true,frame=0,vertexCount=0;
+  // Avoid synchronously laying out all cards after the camera transform.
+  // The viewport changes on resize, not on every animation frame.
+  let viewport={width:stage.clientWidth,height:stage.clientHeight};
+  new ResizeObserver(([entry])=>{
+    viewport=entry.contentRect;
+    schedule();
+  }).observe(stage);
   let cards=[];
   function rebuild(){
     const {nodes,edges,width,height,port}=scene(), vertices=[];
@@ -84,7 +91,7 @@ async function startCanvasBackend({world, svg, stage, scene, view}) {
     for(const {from,to,path} of edges){
       const x=from.x+width(from),y=from.y+port,end=to.x,ey=to.y+port,bend=Math.max(60,Math.abs(end-x)/2);
       const flags=path.classList;
-      const color=flags.contains('sel')?[1,1,1,1]:flags.contains('hl')?[.95,.66,.23,1]:[1,1,1,flags.contains('dim')?.04:.16];
+      const color=flags.contains('sel')?[1,1,1,1]:flags.contains('hl')?[.95,.66,.23,1]:[1,1,1,flags.contains('source-link')?.032:flags.contains('dim')?.04:.16];
       const radius=color[3]===1?1:.75;
       // Target a fraction of a device pixel even at the editor's maximum zoom.
       const tolerance=.45/(2.5*devicePixelRatio);
@@ -113,27 +120,29 @@ async function startCanvasBackend({world, svg, stage, scene, view}) {
       stroke(x,y,x+bend,y,end-bend,ey,end,ey,0);
     }
     cards=[];
-    for(const n of nodes){
+    // Only very large boards use DOM culling. Reading every card height here
+    // would otherwise force layout on each highlight or geometry change.
+    if(nodes.length-groups.size>=500 || world.querySelector('.gpu-compact')) for(const n of nodes){
       if(n.kind==='group')continue;
       const x=n.x,y=n.y,right=x+width(n),bottom=y+height(n);
       const el=document.getElementById('n_'+n.id);
-      if(el)cards.push({el,x,y,right,bottom,compact:el.classList.contains('gpu-compact'),hidden:el.classList.contains('gpu-offscreen'),media:el.querySelector('video[preload=none],audio[preload=none]')});
+      if(el)cards.push({el,x,y,right,bottom,compact:el.classList.contains('gpu-compact'),hidden:el.classList.contains('gpu-offscreen')});
     }
     vertexCount=vertices.length/6;active.upload(new Float32Array(vertices));dirty=false;
   }
   function render(){
     frame=0;if(!active)return;
     try {
-      const {x,y,k}=view(),w=stage.clientWidth,h=stage.clientHeight;
+      const {x,y,k}=view(),{width:w,height:h}=viewport;
       if(!w||!h)return;
-      canvas.style.width=w+'px';canvas.style.height=h+'px';
+      if(canvas.style.width!==w+'px')canvas.style.width=w+'px';
+      if(canvas.style.height!==h+'px')canvas.style.height=h+'px';
       const pw=Math.round(w*devicePixelRatio),ph=Math.round(h*devicePixelRatio);
       if(canvas.width!==pw||canvas.height!==ph){canvas.width=pw;canvas.height=ph;}
       if(dirty)rebuild();
       const margin=180;
       for(const card of cards){
         const outside=cards.length>=500 && (card.right*k+x < -margin || card.x*k+x > w+margin || card.bottom*k+y < -margin || card.y*k+y > h+margin);
-        if(!outside && card.media){card.media.preload='metadata';card.media=null;}
         if(outside!==card.compact){
           if(outside)card.el.style.setProperty('--gpu-height',(card.bottom-card.y)+'px');
           card.el.classList.toggle('gpu-compact',outside);card.compact=outside;
@@ -164,7 +173,6 @@ async function startCanvasBackend({world, svg, stage, scene, view}) {
       }catch(error){console.debug('Canvas backend unavailable',error);}
     }
     stage.dataset.gpuUnavailable='true';
-    for(const media of world.querySelectorAll('video[preload=none],audio[preload=none]'))media.preload='metadata';
   }
   await fallback();
   return schedule;

@@ -14,13 +14,15 @@
 #agentMentions .ag-pick:hover,#agentMentions .ag-pick.in-range{background:#414145}
 ::highlight(agent-paragraph){background:#815727;color:#fff}
 .ag-lit{outline:2px solid var(--accent);border-radius:4px}
-.da-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:8px}
-.da-actions button{background:#353536;color:var(--text);padding:5px 10px;border-radius:7px;font-size:12px}
-.da-actions .da-apply{background:var(--accent);color:#191712;font-weight:600}
 @media(max-width:760px){
 .doc-editor.with-ai .rbody{flex-direction:column}
 .doc-editor.with-ai .doc-ruler{display:none}
 .doc-editor #agentPanel{width:100%;height:60%;border-top:1px solid var(--line)}
 }
-.da-actions{flex-wrap:wrap}
-.da-actions textarea{width:100%;resize:vertical;border:1px solid #49494d;border-radius:7px;padding:8px;background:var(--s2);color:inherit;font:inherit}
+.doc-editor .da-quote-menu{position:absolute;z-index:12;min-width:136px;padding:4px;background:#29292c;border:1px solid #ffffff1f;border-radius:10px;box-shadow:0 6px 22px #0005;user-select:none}
+.doc-editor .da-quote-menu button{display:block;width:100%;text-align:left;padding:6px 12px;border:0;border-radius:6px;background:transparent;color:#f3f3f5;font:14px/1.45 system-ui;cursor:pointer}
+.doc-editor .da-quote-menu button:hover{background:#414145}
+.doc-editor .rmain{position:relative}
+.da-flash{position:absolute;pointer-events:none;background:#ffbe493d;border-radius:3px;animation:da-fade 2.8s ease-out forwards}
+@keyframes da-fade{0%,45%{opacity:1}100%{opacity:0}}
+@media(prefers-reduced-motion:reduce){.da-flash{animation-timing-function:step-end}}

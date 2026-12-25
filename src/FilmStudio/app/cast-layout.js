@@ -14,7 +14,8 @@ const CastLayout = (() => {
     }
     return children;
   }
-  function fit(group, children, measure = () => 0) {
+  function fit(group, children, measure = () => 0, board) {
+    if (board && group.layout === 'storyboard') return board(group);
     const items = (children.get(group.id) || []).slice().sort((a,b) =>
       Number(b.kind === 'group') - Number(a.kind === 'group') ||
       (a.layoutRow ?? 0) - (b.layoutRow ?? 0));
@@ -49,7 +50,7 @@ const CastLayout = (() => {
       for (const n of row) {
         n.x = x;
         n.y = y;
-        if (n.kind === 'group') fit(n,children,measure);
+        if (n.kind === 'group') fit(n,children,measure,board);
         const min = {image:236, text:150, audio:190, video:360};
         height = Math.max(height, n.h || 0, min[n.kind] || 0, n.kind === 'group' ? 0 : measure(n));
         x += (n.w || (n.kind === 'video' && !n.sourceId ? 320 : 280)) + gap;

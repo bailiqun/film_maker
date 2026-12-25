@@ -62,7 +62,7 @@ IMAGE_PROVIDER_CONFIG = AssetProviderConfig.from_environment(
 VIDEO_PROVIDER_CONFIG = AssetProviderConfig.from_environment("MOVIE_MCP_VIDEO_PROVIDER")
 AUDIO_PROVIDER_CONFIG = AssetProviderConfig.from_environment("MOVIE_MCP_AUDIO_PROVIDER")
 TTS_PROVIDER_CONFIG = AssetProviderConfig.from_environment("MOVIE_MCP_TTS_PROVIDER")
-ASR_PROVIDER_CONFIG = AssetProviderConfig.from_environment("MOVIE_MCP_ASR_PROVIDER")
+ASR_PROVIDER_CONFIG = AssetProviderConfig.from_environment("MOVIE_MCP_ASR_PROVIDER", "volcengine")
 
 TOOL_PROVIDER_CONFIGS = {
     "gen_image": IMAGE_PROVIDER_CONFIG,

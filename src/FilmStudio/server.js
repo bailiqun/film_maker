@@ -10,12 +10,18 @@ const fsp = fs.promises;
 const path = require('path');
 const https = require('https');
 const { URL } = require('url');
+const docHistory = require('./document-history');
 const { checkFilmWorkflow } = require('./film-workflow');
+const CanvasLayout = require('./app/canvas-layout');
+const { geometry } = CanvasLayout;
+const { createHash } = require('node:crypto');
+const { createThumbnailHandler } = require('./canvas-thumbnails');
 
 const MCP_STDIO = process.argv.includes('--mcp');
 const log = (...a) => (MCP_STDIO ? console.error : console.log)(...a);
 
 const ROOT = __dirname;
+const thumbnail = createThumbnailHandler(path.resolve(ROOT, '../../.runtime/FilmStudio/thumbnails'));
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const DEFAULT_CONFIG = {
   port: 5178,
@@ -43,7 +49,6 @@ const MIME = {
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.flac': 'audio/flac'
 };
 const TEXT_EXT = /\.(md|txt|fountain|ya?ml|json|csv)$/i;
-const NODE_W = 280;
 
 function send(res, code, body, type) {
   const isBuf = Buffer.isBuffer(body);
@@ -90,6 +95,70 @@ async function writeAtomic(file, data) {
   await fsp.rename(tmp, file);
 }
 
+// Check each component before descending, including when creating the upload directory.
+async function copyPath(root, rel, mkdir = false) {
+  if (!root || /[\\:\0]/.test(rel) || rel.split('/').some(p => !p || p === '.' || p === '..')) {
+    throw err('无效的素材路径：' + rel);
+  }
+  let file = root, stat;
+  for (const part of ['', ...rel.split('/')]) {
+    file = path.join(file, part);
+    if (mkdir && part) {
+      try { await fsp.mkdir(file); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    }
+    try { stat = await fsp.lstat(file); }
+    catch (e) { if (e.code === 'ENOENT') throw err('找不到文件：' + rel, 404); throw e; }
+    if (stat.isSymbolicLink()) throw err('复制素材时不允许符号链接：' + rel);
+  }
+  if (mkdir ? !stat.isDirectory() : !stat.isFile()) throw err('素材路径类型错误：' + rel);
+  return file;
+}
+
+// Only transfer files here. The editor adds the new nodes in one undoable edit.
+async function copyProjectAssets(id, body) {
+  const {sourceProject, files} = body || {};
+  if (typeof sourceProject !== 'string' || !Array.isArray(files) || files.some(f => typeof f !== 'string' || !f)) {
+    throw err('请指定源工程和素材路径列表');
+  }
+  const source = projectDir(sourceProject), target = projectDir(id);
+  await copyPath(source, 'project.json');
+  await copyPath(target, 'project.json');
+  const project = await loadProject(sourceProject);
+  const allowed = new Set();
+  for (const n of project.nodes || []) {
+    allowed.add(n.file);
+    for (const v of n.versions || []) {
+      allowed.add(v.file);
+      allowed.add(v.reference_file);
+    }
+  }
+  const requested = new Set(files);
+  for (const rel of requested) {
+    if (!allowed.has(rel)) throw err('源工程中没有引用此文件：' + rel, 409);
+  }
+  if (!requested.size) return {files:{}};
+  const uploads = await copyPath(target, 'assets/uploads', true);
+  const copied = new Map();
+  try {
+    for (const rel of requested) {
+      const src = rel.startsWith('mcp:') ? await copyPath(CONFIG.mcpWorkspace, rel.slice(4)) : await copyPath(source, rel);
+      const {name, ext} = path.parse(src);
+      for (let i = 0; ; i++) {
+        const dest = name + (i ? '-' + i : '') + ext;
+        try {
+          await fsp.copyFile(src, path.join(uploads, dest), fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+          copied.set(rel, 'assets/uploads/' + dest);
+          break;
+        } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      }
+    }
+    return {files:Object.fromEntries(copied)};
+  } catch (e) {
+    await Promise.allSettled([...copied.values()].map(rel => fsp.unlink(inProject(id, rel))));
+    throw e;
+  }
+}
+
 // ---------- 工程读写（同一进程内按工程串行） ----------
 const locks = new Map();
 function withLock(id, fn) {
@@ -98,28 +167,48 @@ function withLock(id, fn) {
   locks.set(id, next.catch(() => {}));
   return next;
 }
-const geometryKeys = ['x', 'y', 'w', 'h'];
-function geometry(node) {
-  return Object.fromEntries(geometryKeys.filter(k => node[k] !== undefined).map(k => [k, node[k]]));
+// Detect external project.json edits even if the writer copied stale coordinates.
+// Plain reads do not write the project or change its mtime.
+function layoutHash(project) {
+  return createHash('sha256').update(CanvasLayout.structure(project.nodes || [])).digest('hex');
 }
-function withGeneratedLayout(project) {
-  const previous = new Map((project.layoutUndo || []).map(change => [change.id, change.before]));
-  for (const node of project.nodes || []) {
-    node.generatedLayout ??= geometry(previous.get(node.id) || node);
+function prepareLayout(project, previousHash = project.layoutHash) {
+  if (CanvasLayout.needsRepair(project.nodes || []) || previousHash && previousHash !== layoutHash(project)) {
+    CanvasLayout.arrange(project);
+    project.layoutHash = layoutHash(project);
+  }
+  if (previousHash && CanvasLayout.restoreWorkflow(project)) project.layoutHash = layoutHash(project);
+  // Older Arrange versions sometimes recorded an empty box as the undo target.
+  if (project.layoutUndo?.some(change => change.before && !CanvasLayout.placed(change.before))) {
+    delete project.layoutUndo;
+  }
+  for (const n of project.nodes || []) {
+    if (!CanvasLayout.placed(n.generatedLayout)) n.generatedLayout = geometry(n);
   }
   return project;
 }
 async function loadProject(id) {
-  try { return withGeneratedLayout(JSON.parse(await fsp.readFile(inProject(id, 'project.json'), 'utf8'))); }
+  try { return prepareLayout(JSON.parse(await fsp.readFile(inProject(id, 'project.json'), 'utf8'))); }
   catch (e) { if (e.code === 'ENOENT') throw err('工程不存在：' + id, 404); throw e; }
 }
-async function saveProject(id, p) {
+const historyFor=id=>docHistory.historyStore(projectDir(id),writeAtomic);
+async function saveProject(id, p, before, actor='agent') {
+  p.layoutHash = layoutHash(p);
   p.updated = new Date().toISOString();
-  await writeAtomic(inProject(id, 'project.json'), JSON.stringify(p, null, 2));
+  const write=()=>writeAtomic(inProject(id,'project.json'),JSON.stringify(p,null,2));
+  if(before)await historyFor(id).commit(docHistory.changes(before,p),actor,write);
+  else await write();
   return (await fsp.stat(inProject(id, 'project.json'))).mtimeMs;
 }
 function mutate(id, fn) {
-  return withLock(id, async () => { const p = await loadProject(id); p.nodes = p.nodes || []; const r = await fn(p); await saveProject(id, p); return r; });
+  return withLock(id,async()=>{
+    const p=await loadProject(id);
+    p.nodes ||= [];
+    const before=docHistory.snapshot(p);
+    const result=await fn(p);
+    await saveProject(id,p,before);
+    return result;
+  });
 }
 
 // ---------- 过程日志 events.jsonl（只追加） ----------
@@ -174,6 +263,33 @@ function diffEvents(a, b) {
   return out;
 }
 
+// Only expose the routing fields. Episode prompts and casts stay in their own projects.
+function seriesInfo({series:s}) {
+  if (!s || typeof s.id !== 'string' || !safeId(s.id) || typeof s.library !== 'string' || !safeId(s.library)) return;
+  if (s.role !== 'library' && !(s.role === 'episode' && Number.isSafeInteger(s.episode) && s.episode > 0)) return;
+  return {id:s.id, role:s.role, episode:s.role === 'library' ? 0 : s.episode, library:s.library};
+}
+// Scoped to the active chat. Never accept destination or library IDs from the model.
+function importSharedAssets(pid, expected, ids) {
+  return withLock(pid, async () => {
+    const store = require('./series').createStore(PROJECTS());
+    const before = store.context(pid);
+    const current = seriesInfo(before);
+    if (current?.role!=='episode' || expected?.role!=='episode' || current.id!==expected.id ||
+        current.episode!==expected.episode || current.library!==expected.library) {
+      throw err('分集或共享库已变化，请刷新工程',409);
+    }
+    const existing = new Set(before.assets.map(a=>a.id));
+    const {added} = store.add(pid,ids);
+    const {assets} = store.context(pid,ids);
+    // The canvas polls /mtime for both project.json and events.jsonl and checks dirty edits before syncing.
+    for (const a of assets) if (!existing.has(a.id)) {
+      await appendEvent(pid,{actor:'agent',type:'node_created',node:a.id,library:current.library,
+        version:a.version,summary:`从共享素材库引入「${a.title || a.id}」v${a.version}`});
+    }
+    return {id:pid,added,assets};
+  });
+}
 async function listProjects() {
   await fsp.mkdir(PROJECTS(), { recursive: true });
   const out = [];
@@ -183,7 +299,7 @@ async function listProjects() {
     try {
       const st = await fsp.stat(pj);
       const p = JSON.parse(await fsp.readFile(pj, 'utf8'));
-      out.push({ id: d.name, name: p.name || d.name, mtime: st.mtimeMs, nodes: (p.nodes || []).length });
+      out.push({ id: d.name, name: p.name || d.name, mtime: st.mtimeMs, nodes: (p.nodes || []).length, series: seriesInfo(p) });
     } catch (_) {}
   }
   return out.sort((a, b) => b.mtime - a.mtime);
@@ -199,80 +315,9 @@ async function createProject(name, id) {
   return id;
 }
 
-// ---------- 布局：没给坐标的节点自动摆放 ----------
-const nodeHeightGuess = n => n.kind === 'text' ? 240 : n.kind === 'audio' ? 200 : 330;
-function insideGroup(g, n) { return n.kind !== 'group' && n.x >= g.x && n.y >= g.y && n.x < g.x + (g.w || 620) && n.y < g.y + (g.h || 400); }
-const layoutStoryboard = require('./app/storyboard-layout');
-const CastLayout = require('./app/cast-layout');
-function autoPlace(p, node, groupId) {
-  const groups = p.nodes.filter(n => n.kind === 'group');
-  const right = p.nodes.length ? Math.max(...p.nodes.map(n => n.x + (n.w || (n.kind === 'group' ? 620 : NODE_W)))) : -90;
-  let g = groups.find(n => n.id === (groupId || node.parentGroup));
-  if (groupId === null || (node.kind === 'group' && !g)) {
-    node.x ??= right + 90;
-    node.y ??= -20;
-    if (node.kind === 'group') { node.w ||= 340; node.h ||= 160; }
-    return;
-  }
-  const titles = { text: '文档', image: '图片资产', video: '视频 / 镜头', audio: '声音' };
-  const title = titles[node.kind];
-  if (!g) {
-    g = groups.find(n => n.autoKind === node.kind || n.title === title);
-    if (!g) {
-      g = { id: 'g' + Math.random().toString(36).slice(2, 8), kind: 'group', title,
-        autoKind: node.kind, x: right + 90, y: -20, w: 340, h: 160 };
-      p.nodes.unshift(g);
-    }
-  }
-  node.parentGroup = g.id;
-  const members = p.nodes.filter(n => n.parentGroup === g.id || (!n.parentGroup && insideGroup(g,n)));
-  const height = n => n.kind === 'group' ? n.h || 160 : nodeHeightGuess(n);
-  if (node.kind === 'group') {
-    node.w ||= 340;
-    node.h ||= 160;
-  }
-  const cards = members.filter(n => n.kind !== 'group');
-  let line = [];
-  if (node.kind !== 'group' && (g.layout === 'rows' || node.layoutRow != null)) {
-    node.layoutRow ??= Math.max(0, ...cards.map(n => n.layoutRow ?? 0));
-    line = cards.filter(n => (n.layoutRow ?? 0) === node.layoutRow);
-    if (line.length && line.length % 4 === 0) line = [];
-    else line = line.slice(-((line.length % 4) || 4));
-  }
-  node.x ??= line.length ? Math.max(...line.map(n => n.x + (n.w || NODE_W))) + 24 : g.x + 26;
-  node.y ??= line.length ? line[0].y : Math.max(g.y + 48, ...members.map(n => n.y + height(n) + 48));
-  const descendants = parent => p.nodes.filter(n => n.parentGroup === parent.id ||
-    (!n.parentGroup && insideGroup(parent,n) && !groups.some(inner =>
-      inner.parentGroup === parent.id && insideGroup(inner,n))));
-  function shift(n, dx, dy){
-    const nested = n.kind === 'group' ? descendants(n) : [];
-    n.x += dx; n.y += dy;
-    for (const child of nested) shift(child, dx, dy);
-  }
-  let content = [node];
-  const visited = new Set();
-  while (g && !visited.has(g.id)) {
-    visited.add(g.id);
-    const oldW = g.w || 340, oldH = g.h || 160;
-    g.w = Math.max(oldW, ...content.map(n => n.x + (n.w || NODE_W) + 26 - g.x));
-    g.h = Math.max(oldH, ...content.map(n => n.y + height(n) + 32 - g.y));
-    const parent = groups.find(n => n.id === g.parentGroup);
-    if (parent && g.h > oldH) {
-      for (const sibling of descendants(parent).filter(n => n.id !== g.id && n.y >= g.y + oldH))
-        shift(sibling, 0, g.h - oldH);
-    }
-    if (!parent && g.h > oldH) {
-      for (const sibling of groups.filter(n => !n.parentGroup && n.y >= g.y + oldH &&
-        n.x < g.x + g.w && n.x + (n.w || 620) > g.x)) shift(sibling, 0, g.h - oldH);
-    }
-    if (!parent && g.w > oldW) {
-      for (const sibling of groups.filter(n => !n.parentGroup && n.x >= g.x + oldW))
-        shift(sibling, g.w - oldW, 0);
-    }
-    g = parent;
-    if (g) content = descendants(g);
-  }
-}
+const {takeOutputSize,resizeImage}=require('./image-output');
+const VideoDuration = require('./app/video-duration');
+const MediaVersions = require('./app/media-versions');
 
 // ---------- 静态文件（支持 Range） ----------
 async function serveFile(req, res, abs) {
@@ -296,14 +341,14 @@ async function serveFile(req, res, abs) {
 
 // ---------- 调用 mymcp（Streamable HTTP 客户端） ----------
 let rpcId = 1;
-async function upPost(msg) {
+async function upPost(msg,signal) {
   const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream' };
   const url = new URL(CONFIG.mcpUrl);
   const transport = url.protocol === 'https:' ? https : http;
   const body = JSON.stringify(msg);
   headers['Content-Length'] = Buffer.byteLength(body);
   const { status, responseHeaders, text } = await new Promise((resolve, reject) => {
-    const request = transport.request(url, { method: 'POST', headers }, response => {
+    const request = transport.request(url, { method: 'POST', headers, signal }, response => {
       let text = '';
       response.setEncoding('utf8');
       response.on('data', chunk => { text += chunk; });
@@ -342,11 +387,11 @@ async function videoCapabilities(){
     [model,model==='seedance-2.5'?{image:30,audio:3}:{image:9,audio:0}]));
   throw err('未识别的视频提供方');
 }
-async function upCall(name, args) {
-  const initialization = await upPost({ jsonrpc: '2.0', id: rpcId++, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'filmstudio', version: '0.2.0' } } });
+async function upCall(name, args, signal) {
+  const initialization = await upPost({ jsonrpc: '2.0', id: rpcId++, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'filmstudio', version: '0.2.0' } } },signal);
   if (initialization?.error) throw new Error('Movie MCP 初始化失败：' + JSON.stringify(initialization.error));
-  await upPost({ jsonrpc: '2.0', method: 'notifications/initialized' });
-  const response = await upPost({ jsonrpc: '2.0', id: rpcId++, method: 'tools/call', params: { name, arguments: args } });
+  await upPost({ jsonrpc: '2.0', method: 'notifications/initialized' },signal);
+  const response = await upPost({ jsonrpc: '2.0', id: rpcId++, method: 'tools/call', params: { name, arguments: args } },signal);
   if (response.error) throw new Error(JSON.stringify(response.error));
   return response.result;
 }
@@ -359,17 +404,21 @@ function resultJson(result) {
 async function addVersion(id, nodeId, srcAbs, meta) {
   return mutate(id, async p => {
     const n = p.nodes.find(x => x.id === nodeId); if (!n) throw err('节点不存在：' + nodeId, 404);
-    n.versions = n.versions || [];
-    if (n.file && !n.versions.some(version => version.file === n.file)) {
-      n.versions.push({ v: n.versions.length + 1, file: n.file, note: '原有素材' });
+    MediaVersions.rememberOriginal(n);
+    let v=MediaVersions.next(n),rel;
+    await fsp.mkdir(inProject(id,'assets/gen'),{recursive:true});
+    // Removed versions can still be referenced by exports or an undo snapshot.
+    for(;;v++){
+      rel = `assets/gen/${n.id}-v${v}${path.extname(srcAbs) || ''}`;
+      try {
+        await fsp.copyFile(srcAbs,inProject(id,rel),fs.constants.COPYFILE_EXCL);
+        break;
+      } catch(e){if(e.code!=='EEXIST')throw e;}
     }
-    const v = n.versions.length + 1;
-    const rel = `assets/gen/${n.id}-v${v}${path.extname(srcAbs) || ''}`;
-    await fsp.mkdir(path.dirname(inProject(id, rel)), { recursive: true });
-    await fsp.copyFile(srcAbs, inProject(id, rel));
     n.versions.push(Object.assign({ v, file: rel, time: new Date().toISOString() }, meta));
     n.file = rel;
     if (meta.workflowFingerprint || !n.status || n.status === 'draft' || n.status === 'rejected') n.status = 'review';
+    CanvasLayout.arrange(p);
     return { node: n.id, version: v, file: rel };
   });
 }
@@ -379,9 +428,11 @@ async function generate(id, nodeId, actor = 'user') {
   if (activeGenerations.has(key)) throw err('这个节点正在生成',409);
   activeGenerations.add(key);
   try {
+    publishGenerations(id);
     return await runGeneration(id,nodeId,actor);
   } finally {
     activeGenerations.delete(key);
+    publishGenerations(id);
   }
 }
 
@@ -394,6 +445,9 @@ async function runGeneration(id, nodeId, actor) {
   const gen = node.gen || {};
   if (!gen.prompt) throw err('这个节点没有提示词');
   const tool = gen.tool || (['video','audio'].includes(node.kind) ? node.kind : 'image');
+  if (tool === 'video') {
+    try { VideoDuration.check(VideoDuration.sync(gen)); } catch(e) { throw err(e.message); }
+  }
   const workflow = tool === 'video' ? await checkFilmWorkflow(
     project, node,
     async file => {
@@ -403,11 +457,10 @@ async function runGeneration(id, nodeId, actor) {
     message => err('影视制作关卡：' + message, 409)
   ) : null;
   const ext = tool === 'video' ? '.mp4' : ['audio','gen_audio'].includes(tool) ? '.mp3' : '.png';
-  const history = node.versions || [];
-  const unversioned = node.file && !history.some(version => version.file === node.file);
-  const vno = history.length + (unversioned ? 2 : 1);
+  const vno = MediaVersions.nextGeneration(node);
   const outRel = `filmstudio/${id}/${node.id}-v${vno}-${require('node:crypto').randomUUID()}${ext}`;
   const args = Object.assign({}, gen.params || {}, { prompt: gen.prompt, output_path: outRel });
+  const outputSize=tool==='image'?takeOutputSize(args):null;
   if (gen.model) args.model = gen.model;
   if (tool === 'video' && args.draft === true) args.resolution = '480p';
   const stage = async src => {
@@ -422,6 +475,11 @@ async function runGeneration(id, nodeId, actor) {
     ? [workflow.frame, ...workflow.audio].map(source => ({ id: source.id }))
     : node.refs || [];
   const promptRefsManaged = gen.promptRefsManaged || /\{\{(?:image|audio):[^{}]+\}\}/.test(gen.prompt);
+  if(!workflow && promptRefsManaged && gen.keepInputImages){
+    const images=args.reference_images || (args.reference_image?[args.reference_image]:[]);
+    if(!Array.isArray(images))throw err('原有图片引用格式不正确');
+    refImgs.push(...images);
+  }
   if (workflow || promptRefsManaged) {
     delete args.reference_image;
     delete args.reference_images;
@@ -434,11 +492,18 @@ async function runGeneration(id, nodeId, actor) {
   const inputs={image:[],audio:[]};
   const tokens=/\{\{(image|audio):([^{}]+)\}\}/g;
   const available=promptRefsManaged && !workflow ? new Map(project.nodes.map(n=>[n.id,n])) : new Map(refs.map(ref=>[ref.id,project.nodes.find(n=>n.id===ref.id)]));
+  if(!workflow && promptRefsManaged){
+    for(const id of gen.legacyRefIds||[]){
+      const source=available.get(id);
+      if(!refs.some(r=>r.id===id)||!source?.file||!inputs[source.kind])continue;
+      if(!inputs[source.kind].includes(source))inputs[source.kind].push(source);
+    }
+  }
   args.prompt=gen.prompt.replace(tokens,(_,kind,id)=>{
     const source=available.get(id);
     if(!caps[kind] || source?.kind!==kind || !source.file) throw err('所选模型或镜头绑定不支持此引用：'+id);
     if(!inputs[kind].includes(source)) inputs[kind].push(source);
-    return (kind==='audio'?'@音频':'图片')+(inputs[kind].indexOf(source)+1);
+    return (kind==='audio'?'@音频':'图片')+(inputs[kind].indexOf(source)+1+(kind==='image'?refImgs.length:0));
   });
   for(const source of (workflow || !promptRefsManaged ? available.values() : [])){
     if(!source?.file || !inputs[source.kind]) continue;
@@ -449,9 +514,9 @@ async function runGeneration(id, nodeId, actor) {
     if(!inputs[source.kind].includes(source)) inputs[source.kind].push(source);
   }
   for(const kind of ['image','audio']){
-    if(inputs[kind].length>(caps[kind]||0)) throw err('当前模型最多支持 '+caps[kind]+' 个'+(kind==='image'?'图片':'音频')+'引用');
+    if(inputs[kind].length+(kind==='image'?refImgs.length:0)>(caps[kind]||0)) throw err('当前模型最多支持 '+caps[kind]+' 个'+(kind==='image'?'图片':'音频')+'引用');
   }
-  if(caps.audioNeedsImage && inputs.audio.length && ((!inputs.image.length && !args.reference_image) || args.generate_audio===false))
+  if(caps.audioNeedsImage && inputs.audio.length && ((!inputs.image.length && !refImgs.length && !args.reference_image) || args.generate_audio===false))
     throw err('该视频模型引用音频时需要参考图，并开启生成声音');
   for(const src of inputs.image){refImgs.push(await stage(src));used.push(src.id);}
   for(const src of inputs.audio){refAuds.push(await stage(src));used.push(src.id);}
@@ -469,8 +534,21 @@ async function runGeneration(id, nodeId, actor) {
     if (result && result.isError) throw err('生成失败：' + (info.text || JSON.stringify(info)).slice(0, 500), 502);
     const produced = info.path || outRel;
     const abs = path.isAbsolute(produced) ? produced : path.join(CONFIG.mcpWorkspace, produced);
-    const r = await addVersion(id, nodeId, abs, { prompt: gen.prompt, model: info.model || gen.model || '', params: gen.params || {}, refs: (node.refs || []).map(x => x.id), refsSent: used, workflowFingerprint: workflow?.fingerprint, seconds: Math.round((Date.now() - started) / 1000), source: 'mymcp:' + tool, provider: info.provider || '' });
-    await appendEvent(id, { actor, type: 'generated', node: nodeId, summary: `生成完成 v${r.version}（${Math.round((Date.now() - started) / 1000)} 秒，${info.model || tool}）`, file: r.file });
+    const receipt = video ? MediaVersions.receipt(info) : {};
+    const resized=outputSize ? abs+'.'+require('node:crypto').randomUUID()+'.png' : null;
+    let r;
+    try {
+      if(resized) await resizeImage(abs,resized,outputSize);
+      r=await addVersion(id, nodeId, resized||abs, {
+        prompt: gen.prompt, model: info.model || gen.model || '', params: gen.params || {},
+        refs: (node.refs || []).map(x => x.id), refsSent: used, workflowFingerprint: workflow?.fingerprint,
+        seconds: Math.round((Date.now() - started) / 1000), source: 'mymcp:' + tool, provider: info.provider || '', ...receipt
+      });
+    } finally {
+      if(resized) await fsp.rm(resized,{force:true}).catch(console.warn);
+    }
+    const cost = receipt.platformDeduction ? ' · 本版花费 ' + receipt.platformDeduction : '';
+    await appendEvent(id, { actor, type: 'generated', node: nodeId, summary: `生成完成 v${r.version}（${Math.round((Date.now() - started) / 1000)} 秒，${info.model || tool}）${cost}`, file: r.file, ...receipt });
     return Object.assign(r, { info });
   } catch (e) {
     await appendEvent(id, { actor, type: 'generate_failed', node: nodeId, summary: '生成失败：' + clip(e.message, 200) });
@@ -488,11 +566,15 @@ const TOOLS = [
   { name: 'canvas_focus_node', description: '通知已打开本工程的工作台平滑聚焦指定节点。先从画布确定节点 ID。', inputSchema: S({ project: str('工程 id'), node: str('目标节点 id') }, ['project','node']) },
   { name: 'canvas_list_groups', description: '查询本工程画布分组。返回组 ID、标题、从根到本组的标题路径、父组 ID 和直接成员数。省略 query 列出全部分组。', inputSchema: S({ project: str('工程 id'), query: str('可选，按组标题或路径关键词筛选') }, ['project']) },
   { name: 'canvas_get_project', description: '读取工程：所有节点（提示词、引用、状态、意见、当前文件、版本数）。每个步骤开始前先读，看用户在画布上改了什么、打回了什么。', inputSchema: S({ project: str('工程 id'), full: { type: 'boolean', description: 'true 时返回完整提示词和版本列表' } }, ['project']) },
-  { name: 'canvas_upsert_node', description: '新建或更新一个节点（按 id 合并字段）。返修已有镜头时传 updateOnly:true 和原节点 id，只传需要修改的 gen、refs 等字段，随后在该 id 上生成新版本。kind: text|image|video|audio|group。生成类节点把提示词放在 gen.prompt，参数放 gen.params，工具放 gen.tool(image|video)。阶段组横向展开；创建人物或场景子组时传阶段 group，子组纵向追加；子组设 layout=rows 时素材并排；省略 group 时按文本、图片、视频、声音分组。refs 会整体替换，单独加引用用 canvas_link。', inputSchema: S({ project: str('工程 id'), node: { type: 'object', description: '{id?, kind, title, parentGroup?, sourceId?, layout?, layoutRow?, status?, tags?, text?, file?, gen?, refs?, notes?, x?, y?, w?, h?}' }, updateOnly: { type: 'boolean', description: '返修时设为 true，目标节点必须存在' }, group: groupInput, reason: str('为什么建/改这个节点，记进过程日志') }, ['project', 'node']) },
+  { name: 'canvas_upsert_node', description: '新建或更新一个节点（按 id 合并字段）。返修已有镜头时传 updateOnly:true 和原节点 id，只传需要修改的 gen、refs 等字段，随后在该 id 上生成新版本。kind: text|image|video|audio|group。视频改稿必须按新版整组重新计时，同传 gen.params.duration（整数秒），视频参数按字段合并。生成类节点把提示词放在 gen.prompt，参数放 gen.params，工具放 gen.tool(image|video)。自动按制作类别分列，组内按 layoutRow 排序。创建人物或场景子组时传阶段 group，子组纵向排列，同一人物的卡片并排。省略 group 的新卡按用途和类型归组，无需提供坐标。refs 会整体替换，单独加引用用 canvas_link。', inputSchema: S({ project: str('工程 id'), node: { type: 'object', description: '{id?, kind, title, parentGroup?, sourceId?, layout?, layoutRow?, status?, tags?, text?, file?, gen?, refs?, notes?, x?, y?, w?, h?}' }, updateOnly: { type: 'boolean', description: '返修时设为 true，目标节点必须存在' }, group: groupInput, reason: str('为什么建/改这个节点，记进过程日志') }, ['project', 'node']) },
   { name: 'canvas_write_doc', description: '把一份文本（剧本、分镜表、审稿报告……）写成工程 docs/ 下的文件，并建/更新对应的文本节点。用于所有文本产出。', inputSchema: S({ project: str('工程 id'), path: str('docs/ 下的相对路径，如 01-script/screenplay.md'), content: str('完整文本'), node: { type: 'object', description: '{id, title, status?, tags?, refs?}' }, group: groupInput, reason: str('记进过程日志') }, ['project', 'path', 'content', 'node']) },
   { name: 'canvas_link', description: '让节点 to 引用节点 from（画布上画一条从 from 到 to 的线），role 写用途，如「主体·小兔」「环境1」「风格参考」。', inputSchema: S({ project: str('工程 id'), from: str('被引用的节点 id'), to: str('引用者节点 id'), role: str('用途') }, ['project', 'from', 'to']) },
   { name: 'canvas_generate', description: '用节点的 gen 设置调用 mymcp 生成（image→Seedream，video→Seedance），影视总控工程会校验定版资产和试拍，按首帧及音色绑定传参；结果收进工程，记为新版本和过程事件。视频可能要几分钟。', inputSchema: S({ project: str('工程 id'), node: str('节点 id') }, ['project', 'node']) },
-  { name: 'canvas_attach_file', description: '把一个已有文件收进节点作为新版本：source 为 "mcp:<mymcp 工作区内相对路径>" 或本机绝对路径。用于直接调用 mymcp 工具生成的结果。', inputSchema: S({ project: str('工程 id'), node: str('节点 id'), source: str('文件来源'), prompt: str('生成这个文件用的提示词'), model: str('模型'), note: str('备注') }, ['project', 'node', 'source']) },
+  { name: 'canvas_attach_file', description: '把已有文件收进节点作为新版本。source 为 "mcp:<工作区内相对路径>" 或本机绝对路径。直接生成的视频附上任务返回的计费字段，纯本地剪辑标记 localEdit。', inputSchema: S({
+    project: str('工程 id'), node: str('节点 id'), source: str('文件来源'), prompt: str('生成提示词'), model: str('模型'), note: str('备注'),
+    taskId: str('平台任务编号'), platformDeduction: str('平台返回的本次扣费，无记录时省略'), totalTokens: {type:'integer',minimum:0},
+    localEdit: {type:'boolean',description:'仅本地剪辑，未产生生成费用'}
+  }, ['project', 'node', 'source']) },
   { name: 'canvas_log', description: '往过程日志写一条事件：审核结论、关卡签字、决策理由、废片原因等。', inputSchema: S({ project: str('工程 id'), type: str('如 review / gate / decision / reject / note'), summary: str('一句话'), node: str('相关节点 id'), detail: str('可选，长说明') }, ['project', 'type', 'summary']) },
   { name: 'canvas_read_feedback', description: '读取用户在画布上的操作（改提示词、写意见、改状态、打回、改引用），可按时间过滤。每轮工作开始前调用。', inputSchema: S({ project: str('工程 id'), since: str('ISO 时间，只看这之后的') }, ['project']) },
   { name: 'canvas_events', description: '读取过程日志（全部角色的事件）。', inputSchema: S({ project: str('工程 id'), node: str('只看某个节点'), limit: { type: 'number' } }, ['project']) }
@@ -501,7 +583,12 @@ const TOOLS = [
 function summarizeNode(n, full) {
   const o = { id: n.id, kind: n.kind, title: n.title, status: n.status || 'draft', parentGroup: n.parentGroup ?? null, ...geometry(n) };
   if (n.sourceId) o.sourceId = n.sourceId;
+  if (n.sharedAsset) {
+    const {id,library,version} = n.sharedAsset;
+    o.sharedAsset = {id,library,version};
+  }
   if (n.layout) o.layout = n.layout;
+  if (n.layoutRow != null) o.layoutRow = n.layoutRow;
   if (n.kind === 'group') return Object.assign(o, { x: n.x, y: n.y, w: n.w, h: n.h });
   if (n.file) o.file = n.file;
   if (n.text) o.text = full ? n.text : clip(n.text, 200);
@@ -510,6 +597,10 @@ function summarizeNode(n, full) {
   if (n.notes) o.notes = n.notes;
   if ((n.tags || []).length) o.tags = n.tags;
   o.versions = full ? (n.versions || []) : (n.versions || []).length;
+  if (n.kind==='video' && !n.sourceId) {
+    const {total,missing}=MediaVersions.spending(n);
+    o.videoSpending={total:total===null?null:MediaVersions.display(total),missing};
+  }
   return o;
 }
 function cleanNodeInput(node) {
@@ -528,7 +619,6 @@ async function upsertNode(id, input, group, reason, actor = 'claude', updateOnly
     if (updateOnly && (group !== undefined || ['x', 'y', 'w', 'h', 'parentGroup', 'file'].some(key => key in node))) {
       throw err('返修时只更新原节点的内容字段，结果文件请作为新版本挂载');
     }
-    const original = new Map(p.nodes.map(item => [item.id, geometry(item)]));
     if (group !== undefined && group !== null && (typeof group !== 'string' || !group.trim())) throw err('group 必须为父组 ID 或 null');
     if (group !== undefined && node.parentGroup !== undefined && group !== node.parentGroup) throw err('group 与 node.parentGroup 不一致');
     const parentId = group === undefined ? node.parentGroup : group;
@@ -551,13 +641,11 @@ async function upsertNode(id, input, group, reason, actor = 'claude', updateOnly
         throw err('引用卡必须指向同类原始素材');
     }
     const created = !n;
+    if (node.gen && (node.kind || n?.kind) === 'video') {
+      try { node.gen = VideoDuration.merge(n?.gen,node.gen); } catch(e) { throw err(e.message); }
+    }
     if (created) {
       n = Object.assign({ id: node.id || ((node.kind === 'group' ? 'g' : 'n') + Math.random().toString(36).slice(2, 8)), kind: 'text', title: '未命名', status: 'draft', refs: [], versions: [], tags: [] }, node);
-      const parent = p.nodes.find(g => g.id === parentId);
-      if (parent?.layout !== 'storyboard' && (n.x === undefined || n.y === undefined) &&
-          !(n.x === undefined && n.y === undefined && CastLayout.place(p.nodes,n))) {
-        autoPlace(p, n, parentId);
-      }
       p.nodes.push(n);
       if (n.kind === 'group') p.nodes.sort((a, b) => (a.kind === 'group' ? 0 : 1) - (b.kind === 'group' ? 0 : 1));
     } else {
@@ -567,28 +655,24 @@ async function upsertNode(id, input, group, reason, actor = 'claude', updateOnly
       n._changed = before !== JSON.stringify({ s: n.status, p: n.gen && n.gen.prompt, notes: n.notes });
     }
     for (const r of n.refs || []) if (!p.nodes.some(x => x.id === r.id)) throw err(`引用的节点不存在：${r.id}`);
-    if (created && n.parentGroup) {
-      const byId = new Map(p.nodes.map(item => [item.id,item]));
-      let board = byId.get(n.parentGroup);
-      while (board && byId.get(board.parentGroup)?.layout === 'storyboard') board = byId.get(board.parentGroup);
-      if (board?.layout === 'storyboard') layoutStoryboard(p.nodes, board.id);
-    }
-    // Record exactly what generation placed, including groups shifted by new assets.
-    for (const item of p.nodes) {
-      const old = original.get(item.id);
-      if (!old) item.generatedLayout = geometry(item);
-      else for (const key of geometryKeys) {
-        if (old[key] !== item[key] || (item === n && node[key] !== undefined))
-          item.generatedLayout[key] = item[key];
-      }
-    }
-    const out = { id: n.id, created, parentGroup: n.parentGroup ?? null, x: n.x, y: n.y }; delete n._changed; return out;
+    CanvasLayout.arrange(p);
+    const out = { id: n.id, created, ...(n.kind==="video"?{duration:n.gen?.params?.duration}:{}), parentGroup: n.parentGroup ?? null, x: n.x, y: n.y }; delete n._changed; return out;
   });
   await appendEvent(id, { actor, type: res.created ? 'node_created' : 'node_updated', node: res.id, summary: `${res.created ? '新建' : '更新'}「${input.title || res.id}」${reason ? '：' + reason : ''}`, fields: Object.keys(node).filter(k => !['x', 'y'].includes(k)) });
   return res;
 }
 
 const focusClients = new Map();
+function publishGenerations(project,clients=focusClients.get(project)){
+  if(!clients?.size)return;
+  const ids=[];
+  for(const key of activeGenerations){
+    const [pid,id]=JSON.parse(key);
+    if(pid===project)ids.push(id);
+  }
+  const message='event: generations\ndata: '+JSON.stringify(ids)+'\n\n';
+  for(const client of clients)if(!client.destroyed)client.write(message);
+}
 
 async function callTool(name, a) {
   a = a || {};
@@ -618,7 +702,7 @@ async function callTool(name, a) {
         return { id: g.id, title: g.title, parentGroup: g.parentGroup ?? null, path, memberCount: counts.get(g.id) || 0 };
       }).filter(g => g.path.join(' / ').toLowerCase().includes(query));
     }
-    case 'canvas_get_project': { const p = await loadProject(a.project); return { id: p.id, name: p.name, updated: p.updated, nodes: (p.nodes || []).map(n => summarizeNode(n, a.full)) }; }
+    case 'canvas_get_project': { const p = await loadProject(a.project); return { id: p.id, name: p.name, series: seriesInfo(p), updated: p.updated, nodes: (p.nodes || []).map(n => summarizeNode(n, a.full)) }; }
     case 'canvas_upsert_node': return await upsertNode(a.project, a.node, a.group, a.reason, 'claude', a.updateOnly);
     case 'canvas_write_doc': {
       if (!TEXT_EXT.test(a.path)) throw err('文档要用 .md/.txt/.fountain/.yaml/.json 结尾');
@@ -627,7 +711,7 @@ async function callTool(name, a) {
         await loadProject(a.project);
         const file = inProject(a.project, rel);
         const exists = fs.existsSync(file);
-        await writeAtomic(file, a.content);
+        await historyFor(a.project).saveFile(file,a.content,'agent');
         return exists;
       });
       const node = Object.assign({ kind: 'text' }, a.node || {}, { file: rel });
@@ -640,7 +724,11 @@ async function callTool(name, a) {
         if (!t || !f) throw err('节点不存在');
         t.refs = t.refs || [];
         const ex = t.refs.find(r => r.id === a.from);
-        if (ex) ex.role = a.role || ex.role; else t.refs.push({ id: a.from, role: a.role || '' });
+        if (ex) ex.role = a.role || ex.role;
+        else {
+          t.refs.push({ id: a.from, role: a.role || '' });
+          if (t.kind==='video' && p.nodes.some(n=>n.id===t.parentGroup && n.layout==='storyboard')) CanvasLayout.arrange(p);
+        }
       });
       await appendEvent(a.project, { type: 'link', node: a.to, ref: a.from, summary: `${a.to} 引用 ${a.from}${a.role ? '（' + a.role + '）' : ''}` });
       return { ok: true };
@@ -649,8 +737,10 @@ async function callTool(name, a) {
     case 'canvas_attach_file': {
       CONFIG = loadConfig();
       const abs = a.source.startsWith('mcp:') ? resolveFile(a.project, a.source) : path.resolve(a.source);
-      const r = await addVersion(a.project, a.node, abs, { prompt: a.prompt || '', model: a.model || '', note: a.note || '', source: a.source });
-      await appendEvent(a.project, { type: 'generated', node: a.node, summary: `收入 v${r.version}：${a.source}${a.note ? '（' + a.note + '）' : ''}`, file: r.file });
+      const receipt = MediaVersions.receipt(a);
+      if (a.localEdit===true && !receipt.taskId && !receipt.platformDeduction) receipt.localEdit=true;
+      const r = await addVersion(a.project, a.node, abs, { prompt: a.prompt || '', model: a.model || '', note: a.note || '', source: a.source, ...receipt });
+      await appendEvent(a.project, { type: 'generated', node: a.node, summary: `收入 v${r.version}：${a.source}${a.note ? '（' + a.note + '）' : ''}`, file: r.file, ...receipt });
       return r;
     }
     case 'canvas_log': return await appendEvent(a.project, { type: a.type, summary: a.summary, node: a.node, detail: a.detail });
@@ -669,7 +759,7 @@ async function handleRpc(msg, scope) {
   const ok = result => ({ jsonrpc: '2.0', id: msg.id, result });
   switch (msg.method) {
     case 'initialize': return ok({ protocolVersion: (msg.params && msg.params.protocolVersion) || '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'filmstudio', version: '0.2.0' },
-      instructions: `FilmStudio 本地画布。影视制作的每一步产出都写进画布：文本用 canvas_write_doc，生成类节点用 canvas_upsert_node + canvas_link 先连好引用，再 canvas_generate；审核与决策用 canvas_log。返修先查原节点 id，以 updateOnly:true 更新输入，canvas_generate 或 canvas_attach_file 写入原节点的新版本。每轮开始先 canvas_read_feedback。画布网页：http://localhost:${CONFIG.port}` });
+      instructions: scope?.cut ? "剪辑台仅使用 cut_edit 提交时间线修改。" : scope?.editing ? "当前为文档校对。通过 scene_context 和 scene_node 查阅剧情，只用 document_patch 修改当前编辑区。" : `FilmStudio 本地画布。影视制作的每一步产出都写进画布：文本用 canvas_write_doc，生成类节点用 canvas_upsert_node + canvas_link 先连好引用，再 canvas_generate；审核与决策用 canvas_log。返修先查原节点 id，以 updateOnly:true 更新输入，canvas_generate 或 canvas_attach_file 写入原节点的新版本。每轮开始先 canvas_read_feedback。画布网页：http://localhost:${CONFIG.port}` });
     case 'ping': return ok({});
     case 'tools/list': return ok({ tools: scope ? scope.tools : TOOLS });
     case 'tools/call': {
@@ -685,26 +775,64 @@ async function handleRpc(msg, scope) {
 }
 
 const chatRuns = new Map();
-const activeChats = new Map();
-const chatFile = id => inProject(id, 'logs/chat-current.json');
-async function currentChat(id) {
-  if (activeChats.has(id)) return activeChats.get(id);
-  try {
-    const state = JSON.parse(await fsp.readFile(chatFile(id), 'utf8'));
-    if (state.running) {
-      state.running = false;
-      state.lines.push({role:'status', content:'服务重启，本轮回复中断'});
-      await storeChat(id,state);
-    }
-    return state;
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
-    const state = {id:require('node:crypto').randomUUID(),lines:[],running:false};
-    await storeChat(id,state);
-    return state;
+const latestChats=new Map();
+const chatKey=(pid,sid)=>JSON.stringify([pid,sid]);
+const chatFile=(pid,sid)=>inProject(pid,sid ? 'logs/chat-'+sid+'.json' : 'logs/chat-current.json');
+const storeChat=(pid,state)=>writeAtomic(chatFile(pid,latestChats.get(pid)===state.id?null:state.id),JSON.stringify(state));
+function chatLabel(state){
+  const content=state.lines.find(l=>l.role==='user')?.content||'新任务';
+  let title=content.slice(0,48);
+  // Keep the node ID available for the task picker's type icon.
+  const start=title.lastIndexOf('{{');
+  if(start>title.lastIndexOf('}}')){
+    const end=content.indexOf('}}',start);
+    if(end>=0 && end<512)title=content.slice(0,end+2);
   }
+  return {id:state.id,title};
 }
-const storeChat = (id,state) => writeAtomic(chatFile(id),JSON.stringify(state));
+// Called under the project lock. Only the newest session owns chat-current.json.
+async function newChat(pid,recent=[]){
+  const state={id:require('node:crypto').randomUUID(),lines:[],running:false,recent};
+  await writeAtomic(chatFile(pid),JSON.stringify(state));
+  latestChats.set(pid,state.id);
+  return state;
+}
+async function currentChat(pid,sid){
+  const active=chatRuns.get(chatKey(pid,sid||latestChats.get(pid)));
+  if(active)return active.state;
+  const archive=sid && sid!==latestChats.get(pid);
+  if(archive && !/^[a-f0-9-]{36}$/.test(sid))throw err('无效的会话',400);
+  let state;
+  try{state=JSON.parse(await fsp.readFile(chatFile(pid,archive?sid:null),'utf8'));}
+  catch(e){
+    if(e.code!=='ENOENT')throw e;
+    if(archive)throw err('会话不存在',404);
+    return newChat(pid);
+  }
+  if(!archive)latestChats.set(pid,state.id);
+  if(state.running){
+    state.running=false;
+    state.lines.push({role:'status',content:'服务重启，本轮回复中断'});
+    await storeChat(pid,state);
+  }
+  return state;
+}
+async function chatView(pid,sid){
+  const current=await currentChat(pid);
+  const state=!sid||sid===current.id?current:await currentChat(pid,sid);
+  const {id,lines,running}=state;
+  const tasks=[chatLabel(current),...(current.recent||[])].map(t=>({...t,running:chatRuns.has(chatKey(pid,t.id))}));
+  return {id,lines,running,tasks,runId:chatRuns.get(chatKey(pid,id))?.id};
+}
+
+async function subtitleScript(id,project){
+  const texts=[project.name];
+  for(const node of project.nodes.filter(n=>/剧本|台词|对白|分镜/.test(n.title)).slice(0,5)){
+    const text=TEXT_EXT.test(node.file)?await fsp.readFile(inProject(id,node.file),'utf8').catch(()=>''):node.text;
+    if(typeof text==='string')texts.push(text.slice(0,4000));
+  }
+  return texts.join('\n').slice(0,12000);
+}
 
 // ---------- HTTP 路由 ----------
 async function route(req, res) {
@@ -713,7 +841,8 @@ async function route(req, res) {
   const seg = p.split('/').filter(Boolean);
 
   const agent = require('./agent');
-  if (p === '/api/agent' || seg[0] === 'agent-mcp') {
+  if (p === '/api/agent' || seg[0] === 'agent-mcp' || seg[0] === 'thumbs' ||
+      (seg[0] === 'api' && seg[1] === 'projects' && ['copy-assets','cut-subtitles'].includes(seg[3]))) {
     const host = req.headers.host;
     if (!['127.0.0.1:', 'localhost:'].some(prefix => host === prefix + CONFIG.port) ||
         (req.headers.origin && req.headers.origin !== 'http://' + host)) return bad(res, 403, '仅支持本机画布');
@@ -726,6 +855,7 @@ async function route(req, res) {
     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
     res.write(': connected\n\n');
     clients.add(res);
+    publishGenerations(project,new Set([res]));
     res.on('close',()=>{clients.delete(res);if(!clients.size)focusClients.delete(project);});
     return;
   }
@@ -733,19 +863,25 @@ async function route(req, res) {
     if (req.method === 'GET') {
       if (u.searchParams.has('conversation')) {
         const id=u.searchParams.get('conversation');await loadProject(id);
-        const {id:sessionId,lines,running}=await withLock(id,()=>currentChat(id));
-        return send(res,200,{id:sessionId,lines,running,runId:chatRuns.get(id)?.id});
+        return send(res,200,await withLock(id,()=>chatView(id,u.searchParams.get('session'))));
       }
       if (u.searchParams.has('catalog')) return send(res,200,await require('./agent-local').catalog(u.searchParams.get('catalog'),u.searchParams.get('model') || ''));
       const local=await agent.discover();
-      return send(res,200,{claude:!!local.claude,agents:Object.entries(agent.names).map(([id,name])=>({id,name,available:!!local[id]}))});
+      return send(res,200,{cutProtocol:1,claude:!!local.claude,agents:Object.entries(agent.names).map(([id,name])=>({id,name,available:!!local[id]}))});
     }
     if (req.method !== 'POST' || !req.headers['content-type']?.startsWith('application/json')) return bad(res, 415, '需要 JSON 请求');
     const body = JSON.parse(await readBody(req, 25 * 1024 * 1024));
-    await loadProject(body.project);
+    const series=seriesInfo(await loadProject(body.project));
     const pid=body.project;
+    const runKey=chatKey(pid,body.sessionId);
+    if(body.patchAck){
+      const run=chatRuns.get(runKey);
+      if(!run || body.runId!==run.id || run.pending?.id!==body.patchAck)return bad(res,409,'该修改已失效');
+      run.pending.finish(body.applied===true,typeof body.reason==='string'?body.reason.slice(0,120):'');
+      return send(res,200,{ok:true});
+    }
     if(body.stop){
-      const run=chatRuns.get(pid);
+      const run=chatRuns.get(runKey);
       if(!run || run.id!==body.runId || run.sessionId!==body.sessionId)return bad(res,409,'这次任务已结束');
       run.controller.abort();
       return send(res,200,{stopping:true});
@@ -756,24 +892,28 @@ async function route(req, res) {
     if (body.newConversation) {
       const state=await withLock(pid,async()=>{
         const old=await currentChat(pid);
-        if(old.running || old.id!==body.sessionId)throw err('会话已更新，请刷新后重试',409);
-        await fsp.rename(chatFile(pid),inProject(pid,'logs/chat-'+old.id+'.json'));
-        return currentChat(pid);
+        if(old.id!==body.sessionId && !old.recent?.some(t=>t.id===body.sessionId))throw err('会话已更新，请刷新后重试',409);
+        const {recent=[],...snapshot}=old;
+        await writeAtomic(chatFile(pid,old.id),JSON.stringify(snapshot));
+        const previous=[chatLabel(old),...recent].filter((t,i)=>i<20||chatRuns.has(chatKey(pid,t.id)));
+        await newChat(pid,previous);
+        return chatView(pid);
       });
       return send(res,200,state);
     }
     let conversation;
     if(body.sessionId && req.headers.accept?.includes('application/x-ndjson')){
       conversation=await withLock(pid,async()=>{
-        const state=await currentChat(pid);
+        const current=await currentChat(pid);
+        const state=current.id===body.sessionId?current:await currentChat(pid,body.sessionId);
         if(state.id!==body.sessionId || state.running || state.lines.length!==body.lineCount)
           throw err('会话已更新，请同步后重试',409);
         const last=body.messages?.at(-1);
         if(last?.role!=='user'||typeof last.content!=='string')throw err('缺少用户消息');
         state.lines.push({role:'user',content:last.content,parts:body.parts,
           pictures:(body.images||[]).map(i=>({name:i.name||'参考图',url:'data:'+i.mime+';base64,'+i.data}))});
-        state.running=true;await storeChat(pid,state);activeChats.set(pid,state);
-        chatRuns.set(pid,{id:require('node:crypto').randomUUID(),sessionId:state.id,controller});
+        state.running=true;await storeChat(pid,state);
+        chatRuns.set(runKey,{state,id:require('node:crypto').randomUUID(),sessionId:state.id,controller});
         return state;
       });
     }
@@ -788,18 +928,77 @@ async function route(req, res) {
           if(lines.at(-1)?.role!=='assistant')lines.push({role:'assistant',content:''});
           lines.at(-1).content+=event.text;
         }else if(event.type==='tool')lines.push({role:'status',tool:event.name,content:event.name});
+        else if(event.type==='nodeEdit')lines.push(event.line);
         else if(event.type==='usage')lines.push({role:'status',usage:true,tokens:event.tokens});
         else if(event.type==='error')lines.push({role:'status',content:event.text});
       }
       if (stream && !res.destroyed) res.write(JSON.stringify(event)+'\n'); };
-    if(conversation)res.setHeader('X-Agent-Run',chatRuns.get(pid).id);
+    if(conversation)res.setHeader('X-Agent-Run',chatRuns.get(runKey).id);
     if (stream) {res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});res.flushHeaders();}
-    if(!conversation)res.on('close',()=>controller.abort());
+    if(!conversation)res.on('close',()=>{if(!res.writableEnded) controller.abort();});
+    const skippedPatches=new Map();
+    let cutApplied=false;
+    const applyPatch=patch=>new Promise((resolve,reject)=>{
+      const cutting=!!body.cutContext;
+      const run=chatRuns.get(runKey);
+      if(!run||run.controller!==controller||res.destroyed||res.writableEnded||controller.signal.aborted)
+        return reject(err('编辑器已断开'));
+      if(run.pending||cutApplied)return reject(err('本轮剪辑已提交'));
+      if(cutting&&(!Array.isArray(patch)||!patch.length||patch.length>100))return reject(err('剪辑操作列表无效'));
+      const id=require('node:crypto').randomUUID();
+      const cancel=()=>finish(false);
+      const timer=setTimeout(cancel,12000);
+      function finish(ok,reason){
+        clearTimeout(timer);res.off('close',cancel);controller.signal.removeEventListener('abort',cancel);
+        delete run.pending;
+        if(cutting){
+          if(!ok)return reject(err(reason||'剪辑台未确认操作，未能确认修改结果'));
+          cutApplied=true;
+          emit({type:'nodeEdit',line:{role:'status',content:'已应用 '+patch.length+' 项剪辑，可在时间线撤销'}});
+          return resolve({applied:true,count:patch.length});
+        }
+        if(ok){
+          const ctx=body.documentContext;
+          const nodeId=patch.nodeId??ctx.节点ID,field=patch.field??ctx.类型;
+          const title=patch.title||ctx.文档||nodeId;
+          emit({type:'nodeEdit',line:{role:'status',nodeEdit:{nodeId,field},content:'已修改「'+title+'」'}});
+          resolve({applied:true});
+        }
+        else {
+          const detail=reason||'编辑器未确认修改，请检查当前选区、版本和文档状态';
+          const nodeId=patch.nodeId??body.documentContext.节点ID;
+          console.warn('[documentPatch]',pid,nodeId,id,detail);
+          if(conversation && !controller.signal.aborted){
+            const key=JSON.stringify([nodeId,detail]);
+            if(!skippedPatches.has(key)){
+              const line={role:'status',content:''};
+              skippedPatches.set(key,{line,count:0});conversation.lines.push(line);
+            }
+            const item=skippedPatches.get(key);
+            item.line.content='「'+(patch.title||body.documentContext.文档||nodeId)+'」跳过 '+(++item.count)+' 处：'+detail;
+          }
+          reject(err(detail));
+        }
+      }
+      run.pending={id,finish};
+      res.once('close',cancel);controller.signal.addEventListener('abort',cancel,{once:true});
+      emit({type:cutting?'cutPatch':'documentPatch',id,patch});
+    });
     try {
-      const reply=await agent.chat(body,{project:body.project,tools:TOOLS,call:callTool,port:CONFIG.port,cwd:projectDir(body.project),
+      let recognition;
+      const reply=await agent.chat(body,{project:body.project,series,loadProject,tools:TOOLS,call:callTool,port:CONFIG.port,cwd:projectDir(body.project),
+        importShared:ids=>importSharedAssets(pid,series,ids),
+        recognizeCut:body.cutContext&&body.cutAudio?.length?()=>recognition??=(async()=>{
+          const project=await loadProject(pid);
+          const entries=await require('./cut-subtitles').transcribe(body.cutAudio,project,file=>resolveFile(pid,file),upCall,controller.signal,body.cutTerms);
+          return {entries,script:await subtitleScript(pid,project)};
+        })():undefined,
+        applyCut:conversation && stream && body.cutContext ? applyPatch : undefined,
+        applyPatch:conversation && body.documentContext?.patchProtocol===1 ? applyPatch : undefined,
+        readText:node=>TEXT_EXT.test(node.file)?fsp.readFile(inProject(pid,node.file),'utf8'):node.text,
         conversation,emit,signal:AbortSignal.any([controller.signal,AbortSignal.timeout(900000)])});
       const question=body.messages.at(-1).content;
-      if (!body.documentContext && !focusRequested && /哪个节点|在哪[里儿]?|找一下.{0,8}节点|定位.{0,8}节点/.test(question)) {
+      if (!body.cutContext && !body.documentContext && !focusRequested && /哪个节点|在哪[里儿]?|找一下.{0,8}节点|定位.{0,8}节点/.test(question)) {
         const ids=new Set(Array.from(String(reply).matchAll(/`([^`\n]+)`/g),match=>match[1]));
         const matches=(await loadProject(pid)).nodes.filter(node=>ids.has(node.id));
         if(matches.length===1 && focusClients.get(pid)?.size){
@@ -813,10 +1012,10 @@ async function route(req, res) {
     } catch(e) {
       if (!stream) throw e;
       if(conversation && controller.signal.aborted){
-        conversation.lines.push({role:'status',content:'已停止'});emit({type:'done'});
+        conversation.lines.push({role:'status',content:'已停止'});emit({type:'done',stopped:true});
       }else emit({type:'error',text:e.message});
     }
-    if(conversation){await withLock(pid,async()=>{conversation.running=false;try{await storeChat(pid,conversation);}finally{activeChats.delete(pid);chatRuns.delete(pid);}});}
+    if(conversation){await withLock(pid,async()=>{conversation.running=false;try{await storeChat(pid,conversation);}finally{chatRuns.delete(runKey);}});}
     return res.end();
   }
   const scope = seg[0] === 'agent-mcp' && agent.sessions.get(seg[1]);
@@ -828,12 +1027,23 @@ async function route(req, res) {
     return send(res, 200, out);
   }
   if (req.method === 'GET' && (p === '/' || p === '/index.html')) return serveFile(req, res, path.join(ROOT, 'app', 'index.html'));
+  if(req.method==='GET'&&p==='/app/effect-packs.js'){
+    const data=require('./effect-packs').presets;
+    res.writeHead(200,{'Content-Type':'application/javascript; charset=utf-8','Cache-Control':'no-store'});
+    return res.end('globalThis.CutPacks='+JSON.stringify(data)+';');
+  }
   if (req.method === 'GET' && seg[0] === 'app') return serveFile(req, res, path.join(ROOT, 'app', path.basename(p)));
+  if (seg[0] === 'thumbs' && seg[1]) {
+    if (req.method !== 'GET') return bad(res, 405, 'GET only');
+    const base = projectDir(seg[1]), rel = seg.slice(2).join('/');
+    const file = rel.startsWith('mcp:') ? await copyPath(CONFIG.mcpWorkspace, rel.slice(4)) : await copyPath(base, rel);
+    return thumbnail(req, res, file);
+  }
   if (seg[0] === 'files' && seg[1]) { CONFIG = loadConfig(); return serveFile(req, res, resolveFile(seg[1], seg.slice(2).join('/'))); }
   if (seg[0] !== 'api') return bad(res, 404, 'not found');
 
   if (p === '/api/video-capabilities' && req.method==='GET') return send(res,200,await videoCapabilities());
-  if (p === '/api/config' && req.method === 'GET') { CONFIG = loadConfig(); return send(res, 200, { mcpUrl: CONFIG.mcpUrl, mcpWorkspaceSet: !!CONFIG.mcpWorkspace, projectsDir: PROJECTS() }); }
+  if (p === '/api/config' && req.method === 'GET') { CONFIG = loadConfig(); return send(res, 200, { mcpUrl: CONFIG.mcpUrl, mcpWorkspaceSet: !!CONFIG.mcpWorkspace, projectsDir: PROJECTS(), copyAssets: true }); }
   if (p === '/api/projects' && req.method === 'GET') return send(res, 200, await listProjects());
   if (p === '/api/projects' && req.method === 'POST') {
     const { name } = JSON.parse((await readBody(req)).toString() || '{}');
@@ -869,22 +1079,65 @@ async function route(req, res) {
         const old = await loadProject(id);
         const st = await fsp.stat(pj);
         if (body.baseMtime && Math.abs(st.mtimeMs - body.baseMtime) > 1) return { conflict: true, mtime: st.mtimeMs };
-        const prior = new Map(old.nodes.map(n => [n.id, n.generatedLayout]));
-        for (const n of body.project.nodes) n.generatedLayout = prior.get(n.id) || n.generatedLayout || geometry(n);
-        const mtime = await saveProject(id, body.project);
+        // The canvas already laid out its edits, including explicit undo/redo.
+        // Other clients may send a whole project with missing or stale positions.
+        prepareLayout(body.project, body.canvasLayout ? null : layoutHash(old));
+        const mtime = await saveProject(id,body.project,docHistory.snapshot(old),'user');
         for (const ev of diffEvents(old, body.project)) await appendEvent(id, Object.assign({ actor: 'user' }, ev));
         return { mtime };
       });
       return r.conflict ? send(res, 409, { error: 'conflict', mtime: r.mtime }) : send(res, 200, r);
+    }
+    if (sub === 'cut-subtitles' && req.method === 'POST') {
+      const {clips,terms,proofread}=JSON.parse((await readBody(req,8*1024*1024)).toString());
+      const job=new AbortController();
+      res.once('close',()=>{if(!res.writableEnded)job.abort();});
+      const project=await loadProject(id);
+      const subtitles=require('./cut-subtitles');
+      const entries=await subtitles.transcribe(clips,project,file=>resolveFile(id,file),upCall,job.signal,terms);
+      let warning;
+      if(entries.length&&proofread){
+        try{
+          const script=await subtitleScript(id,project);
+          await subtitles.correct(entries,content=>agent.chat({
+            mode:proofread.mode,key:proofread.key,model:proofread.model,messages:[{role:'user',content}]
+          },{project:id,tools:[],proofreading:true,port:CONFIG.port,cwd:projectDir(id),emit:()=>{},
+            signal:AbortSignal.any([job.signal,AbortSignal.timeout(180000)])}),script,terms);
+        }catch{warning='Agent 校对未完成，已保留原始识别结果';}
+      }
+      return send(res,200,{entries,warning});
     }
     if (sub === 'analyze-cut' && req.method === 'POST') {
       const {clip,mode}=JSON.parse((await readBody(req,1024*1024)).toString());
       return send(res,200,await require('./cut-export').analyzeCut(clip,await loadProject(id),file=>resolveFile(id,file),mode));
     }
     if (sub === 'export-cut' && req.method === 'POST') {
-      const {clips,output}=JSON.parse((await readBody(req)).toString());
-      const name=await require('./cut-export').exportCut(clips,await loadProject(id),file=>resolveFile(id,file),inProject(id,'exports'),output);
-      return send(res,200,{file:'exports/'+name});
+      const {clips,output,preview}=JSON.parse((await readBody(req)).toString());
+      const folder=preview===true?'exports/preview':'exports';
+      const directory=inProject(id,folder);
+      const project=await loadProject(id);
+      const render=progress=>require('./cut-export').exportCut(clips,project,file=>resolveFile(id,file),directory,output,progress,preview===true);
+      if(!preview&&req.headers.accept==='application/x-ndjson'){
+        res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});
+        const emit=data=>{if(!res.destroyed)res.write(JSON.stringify(data)+'\n');};
+        emit({stage:'prepare'});
+        try{
+          const name=await render(emit);
+          emit({file:folder+'/'+name});
+        }catch(error){emit({error:error.message});}
+        return res.end();
+      }
+      const name=await render();
+      const file=folder+'/'+name;
+      if(preview===true){
+        const manifest=path.join(directory,'current.json');
+        const previous=await fsp.readFile(manifest,'utf8').then(JSON.parse).catch(()=>null);
+        await writeAtomic(manifest,JSON.stringify({clips,output,file}));
+        if(/^exports\/preview\/剪辑-[a-f0-9-]{36}\.mp4$/.test(previous?.file)&&previous.file!==file){
+          await fsp.unlink(inProject(id,previous.file)).catch(()=>{});
+        }
+      }
+      return send(res,200,{file});
     }
     if (sub === 'mtime') {
       const st = await fsp.stat(pj);
@@ -892,6 +1145,10 @@ async function route(req, res) {
       return send(res, 200, { mtime: st.mtimeMs, events: ev ? ev.mtimeMs : 0 });
     }
     if (sub === 'events' && req.method === 'GET') return send(res, 200, await readEvents(id, { node: u.searchParams.get('node') || undefined, limit: 500 }));
+    if (sub === 'copy-assets' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req, 1024 * 1024)).toString());
+      return send(res, 200, await withLock(id, () => copyProjectAssets(id, body)));
+    }
     if (sub === 'upload' && req.method === 'POST') {
       const name = path.basename(u.searchParams.get('name') || 'file').replace(/[^\w.\-一-龥]/g, '_');
       const data = await readBody(req);
@@ -905,6 +1162,19 @@ async function route(req, res) {
       });
       return send(res, 200, { file: rel });
     }
+    if(sub==='document-history' && req.method==='GET'){
+      const field=u.searchParams.get('field'),nodeId=u.searchParams.get('node');
+      if(!['text','prompt','notes'].includes(field))return bad(res,400,'不支持的文档类型');
+      const rows=await withLock(id,async()=>{
+        const project=await loadProject(id);
+        const node=project.nodes.find(n=>n.id===nodeId);
+        if(!node)throw err('节点不存在',404);
+        const key=field==='text' && node.file && TEXT_EXT.test(node.file)
+          ?docHistory.fileKey(projectDir(id),resolveFile(id,node.file)):docHistory.nodeKey(node.id,field);
+        return historyFor(id).read(key);
+      });
+      return send(res,200,rows);
+    }
     if (sub === 'text') {
       const rel = u.searchParams.get('path');
       const abs = resolveFile(id, rel);
@@ -914,7 +1184,8 @@ async function route(req, res) {
         const data = await readBody(req);
         await withLock(id, async () => {
           await loadProject(id);
-          await writeAtomic(abs, data);
+          if(TEXT_EXT.test(rel))await historyFor(id).saveFile(abs,data,'user');
+          else await writeAtomic(abs,data);
           await appendEvent(id, { actor: 'user', type: 'doc_edit', summary: '改写文档 ' + rel, file: rel });
         });
         return send(res, 200, { ok: true });

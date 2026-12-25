@@ -16,7 +16,7 @@ PYTHONPATH=src .runtime/mcp/.venv/bin/python -m mcp
 PYTHONPATH=src .runtime/mcp/.venv/bin/python -m mcp --host 0.0.0.0
 ```
 
-首次配置时，把 `src/mcp/.env.example` 复制为 `src/mcp/.env`，填好凭证并重启服务。每项独立选择 `beiyan` 或 `volcengine`，省略时默认 `beiyan`。
+首次配置时，把 `src/mcp/.env.example` 复制为 `src/mcp/.env`，填好凭证并重启服务。语音识别默认使用 `volcengine`，其他工具默认使用 `beiyan`。
 
 | MCP 工具 | 环境变量 |
 | --- | --- |
